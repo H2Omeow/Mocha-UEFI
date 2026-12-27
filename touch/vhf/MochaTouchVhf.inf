@@ -1,0 +1,57 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=06/02/2024,0.2.1.0
+CatalogFile=MochaTouchVhf.cat
+
+[Manufacturer]
+%Provider%=Models,NTarm
+
+[Models.NTarm]
+%Device%=Install,ACPI\MCHA0001
+%Device%=Install,ROOT\MCHA0001
+
+[DestinationDirs]
+DefaultDestDir=12
+
+[SourceDisksNames]
+1=%Disk%,,,
+
+[SourceDisksFiles]
+MochaTouchVhf.sys=1
+
+[Install.NT]
+CopyFiles=DriverCopy
+
+[DriverCopy]
+MochaTouchVhf.sys
+
+[Install.NT.HW]
+AddReg=VhfFilter
+
+[VhfFilter]
+HKR,,LowerFilters,0x00010008,"vhf"
+
+[Install.NT.Services]
+AddService=MochaTouchVhf,0x00000002,DriverService
+
+[DriverService]
+DisplayName=%Service%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\MochaTouchVhf.sys
+
+[Install.NT.Wdf]
+KmdfService=MochaTouchVhf,KmdfSection
+
+[KmdfSection]
+KmdfLibraryVersion=1.27
+
+[Strings]
+Provider="Mocha touchscreen project"
+Device="Mocha firmware touchscreen source"
+Service="Mocha touchscreen VHF source"
+Disk="Mocha touchscreen driver"

@@ -1,0 +1,340 @@
+diff --git a/touch/mocha_touch_decoder.c b/touch/mocha_touch_decoder.c
+index a57fe8c..28c718d 100644
+--- a/touch/mocha_touch_decoder.c
++++ b/touch/mocha_touch_decoder.c
+@@ -35,6 +35,9 @@ struct decoder {
+ 	unsigned char ready, last_down, selected, pending_press, split_release;
+ 	unsigned short last_x, last_y;
+ 	struct contact contacts[MAX_CONTACTS];
++	/* mXT T15 key array: report id, object address, key bits of the last message. variant is the chip's. */
++	unsigned char key_id, keys, variant;
++	unsigned short t15;
+ };
+ 
+ static struct decoder __efi_runtime_data state;
+@@ -60,6 +63,7 @@ static int boot_syn_read(unsigned short reg, unsigned char *data, unsigned int l
+ 	return mocha_touch_boot_xfer(0, SYN_ADDR, &address, 1, data, len);
+ }
+ 
++#ifndef MOCHA_TOUCH_WINDOWS
+ static int boot_syn_write(unsigned short reg, unsigned char value)
+ {
+ 	unsigned char page[2] = { 0xff, (unsigned char)(reg >> 8) };
+@@ -77,6 +81,7 @@ static unsigned int count_bits_before(const unsigned char *bits, unsigned int n)
+ 		count += (bits[i / 8] >> (i % 8)) & 1;
+ 	return count;
+ }
++#endif
+ 
+ struct rmi_function {
+ 	unsigned short query, control, data;
+@@ -84,7 +89,7 @@ struct rmi_function {
+ };
+ 
+ struct rmi_pdt {
+-	struct rmi_function f01, f11, f12;
++	struct rmi_function f01, f11, f12, f1a;
+ 	unsigned int sources;
+ };
+ 
+@@ -115,6 +120,9 @@ static int read_syn_pdt(struct rmi_pdt *pdt)
+ 				probe_evidence.rmi_evidence |= 1U << 2;
+ 				fn = &pdt->f12;
+ 				break;
++			case 0x1a:
++				fn = &pdt->f1a;
++				break;
+ 			}
+ 			if (fn) {
+ 				fn->present = 1;
+@@ -132,6 +140,7 @@ static int read_syn_pdt(struct rmi_pdt *pdt)
+ 	return pdt->f01.present ? 0 : -1;
+ }
+ 
++#ifndef MOCHA_TOUCH_WINDOWS
+ static int probe_syn(struct decoder *d)
+ {
+ 	struct rmi_pdt pdt;
+@@ -215,6 +224,7 @@ static int probe_syn(struct decoder *d)
+ 		d->touch_intr_mask[bit / 8] |= 1U << (bit % 8);
+ 	return d->max_x && d->max_y;
+ }
++#endif
+ 
+ static int boot_mxt_read(struct decoder *d, unsigned short reg,
+ 			 unsigned char *data, unsigned int len)
+@@ -292,6 +302,7 @@ static int probe_mxt(struct decoder *d, unsigned short *gesture_t100)
+ 	probe_evidence.mxt_evidence |= MXT_FAMILY;
+ 	if (info[1] != 0x04 && info[1] != 0x0b) return 0;
+ 	probe_evidence.mxt_evidence |= MXT_VARIANT;
++	d->variant = info[1];
+ 	if (!info[6] || info[6] > 128) return 0;
+ 	count = info[6];
+ 	for (i = 0; i < 7 + 6 * count; ++i) {
+@@ -320,6 +331,9 @@ static int probe_mxt(struct decoder *d, unsigned short *gesture_t100)
+ 					d->t7 = le16(obj + 1);
+ 					t7_index = index;
+ 				} else if (obj[0] == 44) d->t44 = le16(obj + 1);
++				else if (obj[0] == 15 && ids && !d->key_id) {
++					d->t15 = start; d->key_id = first;
++				}
+ 				else if (obj[0] == 9 && object_size >= 22 && ids) {
+ 					t9 = le16(obj + 1); t9min = first; t9max = reports;
+ 					probe_evidence.mxt_evidence |= MXT_T9;
+@@ -383,6 +397,7 @@ static int probe_mxt(struct decoder *d, unsigned short *gesture_t100)
+ 	return d->fingers != 0;
+ }
+ 
++#ifndef MOCHA_TOUCH_WINDOWS
+ /* Boot-only single-byte writes to validated LENS touch/power objects. */
+ static int boot_mxt_write_byte(struct decoder *d, unsigned short reg, unsigned char value)
+ {
+@@ -519,6 +534,7 @@ int mocha_touch_decoder_init(void)
+ 	state.ready = 1;
+ 	return 0;
+ }
++#endif
+ 
+ static int __efi_runtime runtime_syn_read(unsigned short reg, unsigned char *data,
+ 					unsigned int len)
+@@ -595,6 +611,10 @@ static int __efi_runtime process_mxt(const unsigned char *msg)
+ {
+ 	unsigned int id, slot, x, y, i;
+ 	if (msg[0] == 0xff) return 0;
++	if (state.key_id && msg[0] == state.key_id) {
++		state.keys = msg[2];
++		return 1;
++	}
+ 	if (msg[0] < state.min_id || msg[0] > state.max_id) return 1;
+ 	id = msg[0] - state.min_id;
+ 	if (state.touch_type == 100) {
+@@ -715,3 +735,61 @@ int __efi_runtime mocha_touch_poll(struct mocha_touch_sample *out)
+ 	out->max_x = state.screen_max_x; out->max_y = state.screen_max_y;
+ 	return 1;
+ }
++
++#ifdef MOCHA_TOUCH_WINDOWS
++/* The driver's own way in. The firmware has woken and configured the chip, so everything here only reads. */
++
++/* Data register of function $1A, one bit for each key below the screen. 0: read, 1: the chip has no such function, -1: no answer. */
++int mocha_touch_find_rmi_keys(unsigned short *data)
++{
++	struct rmi_pdt pdt = { 0 };
++
++	if (read_syn_pdt(&pdt)) return -1;
++	if (!pdt.f1a.present) return 1;
++	*data = pdt.f1a.data;
++	return 0;
++}
++
++int mocha_touch_read_rmi_keys(unsigned short data, unsigned char *bits)
++{
++	return runtime_syn_read(data, bits, 1);
++}
++
++/* Takes over a running mXT. 0: ready to be sealed, 1: it has no key array, -1: no answer or not the chip that the firmware found. */
++int mocha_touch_attach_mxt(unsigned char mode, struct mocha_touch_keys_info *info)
++{
++	struct decoder mxt = { 0 };
++	unsigned short unused = 0;
++
++	state.ready = 0;
++	if (!probe_mxt(&mxt, &unused) || mxt.mode != mode) return -1;
++	info->variant = mxt.variant;
++	if (!mxt.key_id) return 1;
++	info->report_id = mxt.key_id;
++	if (boot_mxt_read(&mxt, mxt.t15, &info->control, 1)) return -1;
++	state = mxt;
++	state.screen_max_x = state.max_x;
++	state.screen_max_y = state.max_y;
++	if (state.max_x > state.max_y) { /* as in mocha_touch_decoder_init() */
++		state.screen_max_x = 1535;
++		state.screen_max_y = 2047;
++	}
++	state.ready = 1;
++	return 0;
++}
++
++unsigned char mocha_touch_mxt_keys(void)
++{
++	return state.keys;
++}
++
++/* After a failed transfer nothing is known about fingers and keys. The next poll reports the lift of the finger, if there was one. */
++void mocha_touch_forget(void)
++{
++	unsigned int i;
++
++	for (i = 0; i < MAX_CONTACTS; ++i) state.contacts[i].down = 0;
++	state.keys = state.t5_pending = state.split_release = 0;
++	state.pending_press = state.last_down;
++}
++#endif
+diff --git a/touch/vhf/driver.c b/touch/vhf/driver.c
+index 11e2e30..e8e2b2d 100644
+--- a/touch/vhf/driver.c
++++ b/touch/vhf/driver.c
+@@ -2,6 +2,7 @@
+ #include <wdf.h>
+ #include <vhf.h>
+ #include "poll.h"
++#include "keydev.h"
+ 
+ /* This GUID and variable are shared with the firmware runtime service. */
+ static GUID mocha_guid = { 0x885735a1, 0xb302, 0x48d0,
+@@ -19,6 +20,9 @@ typedef struct _MOCHA_DEVICE {
+     MochaVhfStats published;
+     ULONG last_start;
+     BOOLEAN have_start;
++    MOCHA_KEYDEV keys;
++    BOOLEAN own;        /* the driver reads the touch chip itself, not the firmware */
++    ULONG skipped;
+ } MOCHA_DEVICE, *PMOCHA_DEVICE;
+ 
+ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MOCHA_DEVICE, MochaContext)
+@@ -113,6 +117,21 @@ NTSTATUS MochaControl(WDFDEVICE wdf_device, PIRP irp)
+     return status;
+ }
+ 
++/* Behind a dark screen no finger counts, and one that lies there when the light comes back has to be lifted first. */
++static VOID keys_and_light(PMOCHA_DEVICE device, ULONG now)
++{
++    MochaPoll *p = &device->poll;
++    BOOLEAN was = device->keys.keys.light;
++
++    mocha_keydev_tick(&device->keys, now, p->stats.read_status == 0 && p->stats.tip);
++    if (was && !device->keys.keys.light) {
++        p->work = MOCHA_CANCEL;
++        mocha_deliver(p, now, emit_report, device);
++    } else if (!was && device->keys.keys.light) {
++        p->contact.wait_for_lift = p->contact.have_sample && p->contact.last_sample.down;
++    }
++}
++
+ VOID MochaTimer(WDFTIMER timer)
+ {
+     WDFDEVICE wdf_device = (WDFDEVICE)WdfTimerGetParentObject(timer);
+@@ -122,6 +141,7 @@ VOID MochaTimer(WDFTIMER timer)
+     uint8_t bytes[MT_SIZE];
+     ULONG start, end, delay, period, length = sizeof(bytes), attributes = 0;
+     NTSTATUS status;
++    BOOLEAN own;
+ 
+     (void)WdfWaitLockAcquire(device->lock, NULL);
+     if (!device->polling) {
+@@ -135,24 +155,35 @@ VOID MochaTimer(WDFTIMER timer)
+     }
+     device->last_start = start;
+     device->have_start = TRUE;
++    own = mocha_keydev_look(&device->keys, start);
++    if (own != device->own) {
++        /* Each reader numbers its samples itself. */
++        device->own = own;
++        mocha_stop(p, start, emit_report, device);
++    }
++    if (!device->keys.keys.light) p->contact.wait_for_lift = 1;
+     if (p->work) {
+         /* Keep the original edge until VHF accepts it. A second MTCH read
+          * here could consume the release that follows a rejected DOWN. */
+         mocha_deliver(p, start, emit_report, device);
+-    } else {
++    } else if (own || s->read_status != MOCHA_VARIABLE_NOT_FOUND || !device->keys.running ||
++               ++device->skipped >= MT_IDLE_MS / MT_POLL_MS) {
++        device->skipped = 0;
+         ++s->polls;
+         s->in_read = 1;
+         publish(device);
+-        status = ExGetFirmwareEnvironmentVariable(&mocha_variable, &mocha_guid,
+-                                                   bytes, &length, &attributes);
++        if (own) status = mocha_keydev_touch(&device->keys, bytes);
++        else status = ExGetFirmwareEnvironmentVariable(&mocha_variable, &mocha_guid,
++                                                       bytes, &length, &attributes);
+         end = clock_units(10000);
+         s->read_ms = end - start;
+         s->in_read = 0;
+         mocha_read_result(p, (ULONG)status, bytes, length, end);
+         mocha_deliver(p, end, emit_report, device);
+     }
++    keys_and_light(device, clock_units(10000));
+     publish(device);
+-    period = !p->work && s->read_status == MOCHA_VARIABLE_NOT_FOUND ? MT_IDLE_MS : MT_POLL_MS;
++    period = !p->work && s->read_status == MOCHA_VARIABLE_NOT_FOUND && !device->keys.running ? MT_IDLE_MS : MT_POLL_MS;
+     delay = mocha_next_delay(start, clock_units(10000), period);
+     WdfTimerStart(timer, WDF_REL_TIMEOUT_IN_MS(delay));
+     WdfWaitLockRelease(device->lock);
+@@ -175,6 +206,9 @@ NTSTATUS MochaPrepare(WDFDEVICE wdf_device, WDFCMRESLIST raw, WDFCMRESLIST trans
+     if (!NT_SUCCESS(status)) {
+         VhfDelete(device->vhf, TRUE);
+         device->vhf = NULL;
++    } else {
++        /* Without the keys the touch screen still works. The reason is in the notes. */
++        (void)mocha_keydev_create(&device->keys, wdf_device);
+     }
+     return status;
+ }
+@@ -183,6 +217,7 @@ NTSTATUS MochaRelease(WDFDEVICE wdf_device, WDFCMRESLIST translated)
+ {
+     PMOCHA_DEVICE device = MochaContext(wdf_device);
+     UNREFERENCED_PARAMETER(translated);
++    mocha_keydev_destroy(&device->keys);
+     if (device->vhf) {
+         VhfDelete(device->vhf, TRUE);
+         device->vhf = NULL;
+@@ -206,6 +241,9 @@ NTSTATUS MochaD0Entry(WDFDEVICE wdf_device, WDF_POWER_DEVICE_STATE previous)
+     (void)WdfWaitLockAcquire(device->lock, NULL);
+     device->polling = TRUE;
+     device->have_start = FALSE;
++    device->own = FALSE;
++    device->skipped = 0;
++    mocha_keydev_start(&device->keys);
+     device->poll.stats.running = 1;
+     publish(device);
+     WdfTimerStart(device->timer, WDF_REL_TIMEOUT_IN_MS(1));
+@@ -223,6 +261,9 @@ NTSTATUS MochaD0Exit(WDFDEVICE wdf_device, WDF_POWER_DEVICE_STATE target)
+     /* A waiting callback must be able to acquire the lock and exit. */
+     WdfTimerStop(device->timer, TRUE);
+     device->poll.stats.running = 0;
++    /* The dark screen has made it wait for a lift. Whether a finger is really there, mocha_stop() takes from the last sample. */
++    if (!device->keys.keys.light) device->poll.contact.wait_for_lift = 0;
++    mocha_keydev_stop(&device->keys);
+     mocha_stop(&device->poll, clock_units(10000), emit_report, device);
+     publish(device);
+     return STATUS_SUCCESS;
+diff --git a/touch-platform/mocha_touch_packet.c b/touch-platform/mocha_touch_packet.c
+index 81cee34..11b42ed 100644
+--- a/touch-platform/mocha_touch_packet.c
++++ b/touch-platform/mocha_touch_packet.c
+@@ -171,8 +171,13 @@ static int __efi_runtime wire_transfer(unsigned char addr, const unsigned char *
+ 		queue_header(i2c, nw ? 2 : 1, nr, wire_addr | MT_READ | MT_PACKET_IE);
+ 
+ 	hw->wire_queued = 1;
++	/* Windows can take the processor away between any two lines, for longer than the time limit. So the limit counts from
++	 * here, starts again with every word that arrives, and the clock is looked at before the registers: whatever the
++	 * controller did in the meantime still counts. */
++	begin = mt_ticks();
+ 	for (spins = 0; spins < 100000; spins++) {
+ 		unsigned words, fifo;
++		int late = mt_ticks() - begin >= hw->timeout_ticks;
+ 
+ 		irq = mt_read(i2c, MT_INT_STATUS);
+ 		fifo = mt_read(i2c, MT_FIFO_STATUS);
+@@ -186,6 +191,10 @@ static int __efi_runtime wire_transfer(unsigned char addr, const unsigned char *
+ 			hw->wire_irq = irq;
+ 			return -EIO;
+ 		}
++		if (words) {
++			begin = mt_ticks();
++			late = 0;
++		}
+ 		while (words--) {
+ 			unsigned i, word = mt_read(i2c, MT_RX_FIFO);
+ 
+@@ -198,7 +207,7 @@ static int __efi_runtime wire_transfer(unsigned char addr, const unsigned char *
+ 			mt_write(i2c, MT_INT_STATUS, MT_INT_CLEAR);
+ 			return 0;
+ 		}
+-		if (mt_ticks() - begin >= hw->timeout_ticks)
++		if (late)
+ 			break;
+ 	}
+ 	hw->wire_irq = irq;

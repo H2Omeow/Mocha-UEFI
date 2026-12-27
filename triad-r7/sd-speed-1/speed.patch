@@ -1,0 +1,708 @@
+--- a/windows-desktop/sdmmc3-driver/mochasd3.c
++++ b/windows-desktop/sdmmc3-driver/mochasd3.c
+@@ -13,6 +13,25 @@
+ #define MOCHA_T124_HOST_VERSION 0x0303U
+ #define MOCHA_HC2_V4_MODE 0x1000U
+ 
++/* Faster transfers. "Speed", a REG_DWORD in the service's key, says how far they may go:
++ * 0 as before: the CPU moves every word, and the card runs at 24 MHz. The same when there is no such value
++ * 1 the controller stores what it reads in memory by itself (DMA)
++ * 2 it also fetches what it writes
++ * 3 the card also runs at 48 MHz, in its high-speed mode
++ * The port hears of the high-speed mode only. For the rest it still believes that the CPU moves the data. */
++#define MOCHA_FULL_SPEED 3UL
++#define MOCHA_FAST_KHZ 50000UL
++#define MOCHA_DMA_BYTES 0x100000UL   /* The buffer, aligned to its size. The data lie at its start... */
++#define MOCHA_DMA_SECOND 0x80000UL   /* ...and here is what they are compared with. */
++#define MOCHA_DMA_BLOCKS 512U        /* For one command. 256 KiB never touch a 512 KiB line, where the controller would stop and wait. */
++#define MOCHA_DMA_LINE_512K 0x7000U
++#define MOCHA_CHECKED_WRITES 64U
++#define MOCHA_USE_DMA_READ 1U
++#define MOCHA_USE_DMA_WRITE 2U
++#define MOCHA_USE_FAST 4U
++#define MOCHA_BOTH_LINES (SDHC_PS_CMD_INHIBIT | SDHC_PS_DAT_INHIBIT)
++#define MOCHA_REPORT 0x3144534dUL    /* "MSD1", so that the entry can be found in the file of the log */
++
+ C_ASSERT(sizeof(SDPORT_INITIALIZATION_DATA) == 0x4c);
+ C_ASSERT(FIELD_OFFSET(SDPORT_INITIALIZATION_DATA, GetWriteProtectState) == 0x38);
+ C_ASSERT(FIELD_OFFSET(SDPORT_INITIALIZATION_DATA, PrivateExtensionSize) == 0x44);
+@@ -23,6 +42,28 @@
+ C_ASSERT(FIELD_OFFSET(SDPORT_CAPABILITIES, PioTransferMaxThreshold) == 0x18);
+ C_ASSERT(FIELD_OFFSET(SDPORT_CAPABILITIES, Flags) == 0x24);
+ 
++/* What came of it, for the System log of Windows. */
++typedef enum { MochaTested = 1, MochaWritesChecked, MochaSlowedDown } MOCHA_SPEED_REASON;
++typedef enum { MochaTestCpu = 1, MochaTestDma, MochaTestFast } MOCHA_TEST_STEP;
++
++typedef struct {
++    ULONG Signature;                 /* MOCHA_REPORT */
++    ULONG Reason;
++    ULONG Speed;                     /* what the registry allows */
++    ULONG Use;                       /* MOCHA_USE_... from now on */
++    ULONG Card;                      /* 1 it counts in blocks, 2 it says that it is in its high-speed mode, 4 the port has asked for that */
++    ULONG Step;                      /* the last step of the test */
++    NTSTATUS Status;                 /* of that step, or of the transfer that failed */
++    ULONG Interrupts;                /* the controller's interrupt status at that moment; its present state when the card was busy */
++    ULONG Microseconds[MochaTestFast]; /* for 256 KiB in each step of the test */
++    ULONG Reads, Writes, Checked;    /* commands with DMA so far, and writes that were read back */
++    ULONG Command, Argument, Blocks; /* what failed */
++} MOCHA_SPEED_REPORT;
++C_ASSERT(sizeof(MOCHA_SPEED_REPORT) == 68);
++C_ASSERT(sizeof(IO_ERROR_LOG_PACKET) + sizeof(MOCHA_SPEED_REPORT) <= ERROR_LOG_MAXIMUM_SIZE);
++
++typedef enum { MochaNoFailure, MochaCommandFailed, MochaTransferFailed, MochaTransferStuck } MOCHA_FAILURE;
++
+ typedef struct {
+     SDHC_EXTENSION Host; /* The original sample's capability and response helpers consume this prefix. */
+     PSD_MINIPORT Miniport;
+@@ -39,8 +80,31 @@
+     BOOLEAN Reading;
+     BOOLEAN Resetting;
+     volatile LONG Ready;
++    /* Faster transfers */
++    ULONG Speed;                     /* what the registry allows, 0 without a buffer */
++    ULONG Use;                       /* MOCHA_USE_..., what has passed the test and has not failed since */
++    ULONG Rca;                       /* of the selected card, in its place in an argument */
++    ULONG Done;                      /* finished blocks of the transfer */
++    ULONG Mark;                      /* stands at the end of every block until the controller has stored the data */
++    ULONG Khz;                       /* the clock that was set last */
++    LONG TestedGeneration;
++    USHORT Chunk;                    /* blocks of the command that is on its way */
++    BOOLEAN Tested;
++    BOOLEAN CardCountsBlocks;        /* in an argument, not bytes */
++    BOOLEAN CardFast;                /* the card's own answer to the switch */
++    BOOLEAN PortFast;                /* the port has chosen the high-speed mode */
++    BOOLEAN Dma;                     /* the transfer goes through the buffer */
++    BOOLEAN Checking;                /* the part that was just written is being read back */
++    UCHAR Failure;                   /* MOCHA_FAILURE, waits for the port's error recovery */
++    UCHAR Blamed;                    /* MOCHA_USE_..., what was in use when it happened */
++    MOCHA_SPEED_REPORT Report;
+ } MOCHA_SLOT;
+ 
++static ULONG MochaSpeed;
++/* One controller, one buffer. The port does not say when the device goes, so the buffer stays until Windows ends. */
++static PUCHAR MochaDmaBuffer;
++static ULONG MochaDmaAddress;
++
+ /* Report the last initialization on this device using a volatile PnP property. */
+ typedef enum {
+     MochaCheckResources = 1, MochaCheckClock, MochaCheckCardDetect,
+@@ -74,6 +138,26 @@
+     return STATUS_SUCCESS;
+ }
+ 
++static BOOLEAN MochaPrepareDma(VOID)
++{
++    PHYSICAL_ADDRESS lowest = {0}, highest = {0}, line = {0}, address;
++    PVOID buffer;
++    if (MochaDmaBuffer) return TRUE;
++    highest.LowPart = MAXULONG;
++    line.LowPart = MOCHA_DMA_BYTES;
++    /* Not cached, so neither side can see old data. */
++    buffer = MmAllocateContiguousMemorySpecifyCache(MOCHA_DMA_BYTES, lowest, highest, line, MmWriteCombined);
++    if (!buffer) return FALSE;
++    address = MmGetPhysicalAddress(buffer);
++    if (address.HighPart || (address.LowPart & (MOCHA_DMA_BYTES - 1))) {
++        MmFreeContiguousMemorySpecifyCache(buffer, MOCHA_DMA_BYTES, MmWriteCombined);
++        return FALSE;
++    }
++    MochaDmaAddress = address.LowPart;
++    MochaDmaBuffer = buffer;
++    return TRUE;
++}
++
+ static NTSTATUS MochaPrepareSlot(MOCHA_SLOT *slot, PHYSICAL_ADDRESS pa, PVOID va,
+                                   ULONG length, MOCHA_INIT_REPORT *report)
+ {
+@@ -125,6 +209,8 @@
+     caps->PioTransferMaxThreshold = 512 * MOCHA_MAX_BLOCKS;
+     caps->Flags.UsePioForRead = caps->Flags.UsePioForWrite = 1;
+     caps->Supported.Voltage33V = caps->Supported.DriverTypeB = caps->Supported.AutoCmd12 = 1;
++    slot->Speed = MochaSpeed && MochaPrepareDma() ? MochaSpeed : 0;
++    if (slot->Speed >= MOCHA_FULL_SPEED) caps->Supported.HighSpeed = 1;
+     report->Step = MochaSlotReady;
+     WriteRelease(&slot->Ready, TRUE);
+     return STATUS_SUCCESS;
+@@ -178,6 +264,9 @@
+     UCHAR length;
+     if (ReadAcquire(&slot->Ready)) {
+         SdhcSlotGetResponse(storage, command, response);
++        /* ACMD41: the card is powered up and has said whether it is a high-capacity one. */
++        if (slot->Speed && command->Index == 41)
++            slot->CardCountsBlocks = (SdhcReadRegisterUlong(&slot->Host, SDHC_RESPONSE) & 0xc0000000UL) == 0xc0000000UL;
+     } else {
+         length = SdhcGetResponseLength(command);
+         if (length && length <= 16) RtlZeroMemory(response, length);
+@@ -208,14 +297,11 @@
+     return (BOOLEAN)s->CardPresent;
+ }
+ 
+-NTSTATUS MochaSetClock(MOCHA_SLOT *s, ULONG khz)
++static NTSTATUS MochaClock(MOCHA_SLOT *s, ULONG khz)
+ {
+     SDHC_EXTENSION *h = &s->Host;
+     ULONG target, divisor = 1, code, poll;
+     USHORT clk;
+-    /* SDPORT requests the CSD 50 MHz ceiling even after selecting Normal speed. */
+-    if (khz == 50000UL) khz = MOCHA_MAX_KHZ;
+-    if (khz > MOCHA_MAX_KHZ) return STATUS_NOT_SUPPORTED;
+     if (khz && !s->ParentHz) return STATUS_DEVICE_CONFIGURATION_ERROR;
+     if (khz) {
+         target = khz * 1000;
+@@ -237,6 +323,7 @@
+         if (SdhcReadRegisterUshort(h, SDHC_CLOCK_CONTROL) & SDHC_CC_CLOCK_STABLE) {
+             SdhcWriteRegisterUshort(h, SDHC_CLOCK_CONTROL, clk | SDHC_CC_CLOCK_ENABLE);
+             SdPortWait(10000);
++            s->Khz = khz;
+             return STATUS_SUCCESS;
+         }
+         SdPortWait(100);
+@@ -245,6 +332,294 @@
+     return STATUS_IO_TIMEOUT;
+ }
+ 
++/* At most a few entries for each start of Windows. The System log can be read from the card as well. */
++static VOID MochaTell(MOCHA_SLOT *s, MOCHA_SPEED_REASON reason)
++{
++    PIO_ERROR_LOG_PACKET entry;
++    s->Report.Signature = MOCHA_REPORT;
++    s->Report.Reason = reason;
++    s->Report.Speed = s->Speed;
++    s->Report.Use = s->Use;
++    s->Report.Card = (s->CardCountsBlocks ? 1 : 0) | (s->CardFast ? 2 : 0) | (s->PortFast ? 4 : 0);
++    entry = IoAllocateErrorLogEntry(s->Miniport->ConfigurationInfo.DeviceObject, sizeof(*entry) + sizeof(s->Report));
++    if (!entry) return;
++    RtlZeroMemory(entry, sizeof(*entry));
++    entry->ErrorCode = (NTSTATUS)((reason == MochaSlowedDown ? 0x80040000UL : 0x40040000UL) | reason);
++    entry->FinalStatus = s->Report.Status;
++    entry->DumpDataSize = sizeof(s->Report);
++    RtlCopyMemory(entry->DumpData, &s->Report, sizeof(s->Report));
++    IoWriteErrorLogEntry(entry);
++}
++
++/* Commands which the port does not know about: at PASSIVE_LEVEL or APC_LEVEL, while no request is on its way.
++ * The controller sends no interrupts meanwhile; its status is read instead. The signs of a card pull stay for the port. */
++static VOID MochaTakeInterrupts(MOCHA_SLOT *s, PULONG enabled, PULONG signalled)
++{
++    *signalled = SdhcReadRegisterUlong(&s->Host, SDHC_INTERRUPT_SIGNAL_ENABLE);
++    *enabled = SdhcReadRegisterUlong(&s->Host, SDHC_INTERRUPT_STATUS_ENABLE);
++    SdhcWriteRegisterUlong(&s->Host, SDHC_INTERRUPT_SIGNAL_ENABLE, 0);
++    SdhcWriteRegisterUlong(&s->Host, SDHC_INTERRUPT_STATUS_ENABLE, (ULONG)MOCHA_ERROR_BITS << 16 |
++                           (MOCHA_IRQS & ~SDHC_IS_CARD_DETECT) | (*enabled & SDHC_IS_CARD_DETECT));
++}
++
++static VOID MochaReturnInterrupts(MOCHA_SLOT *s, ULONG enabled, ULONG signalled)
++{
++    SdhcWriteRegisterUlong(&s->Host, SDHC_INTERRUPT_STATUS, ~(ULONG)SDHC_IS_CARD_DETECT);
++    SdhcWriteRegisterUlong(&s->Host, SDHC_INTERRUPT_STATUS_ENABLE, enabled);
++    SdhcWriteRegisterUlong(&s->Host, SDHC_INTERRUPT_SIGNAL_ENABLE, signalled);
++}
++
++static NTSTATUS MochaAwait(MOCHA_SLOT *s, ULONG events, ULONG milliseconds)
++{
++    ULONG64 counter, begin = KeQueryInterruptTimePrecise(&counter);
++    ULONG seen, passed;
++    NTSTATUS status;
++    for (;;) {
++        s->Report.Interrupts = seen = SdhcReadRegisterUlong(&s->Host, SDHC_INTERRUPT_STATUS);
++        if (seen == MAXULONG) return STATUS_DEVICE_NOT_CONNECTED;
++        if (seen & (SDHC_IS_ERROR_INTERRUPT | (ULONG)MOCHA_ERROR_BITS << 16)) {
++            status = SdhcConvertErrorToStatus((USHORT)(seen >> 16));
++            return NT_SUCCESS(status) ? STATUS_IO_DEVICE_ERROR : status;
++        }
++        if ((seen & events) == events) {
++            SdhcWriteRegisterUlong(&s->Host, SDHC_INTERRUPT_STATUS, events);
++            return STATUS_SUCCESS;
++        }
++        passed = (ULONG)(KeQueryInterruptTimePrecise(&counter) - begin); /* in 100 ns */
++        if (passed > milliseconds * 10000) return STATUS_IO_TIMEOUT;
++        SdPortWait(passed < 1000000 ? 2 : 1000);
++    }
++}
++
++/* Wait at most 50 ms until the controller takes a new command and, for a command with data, until the card is ready for them. After a
++ * write the card may go on working. It holds DAT0 low then, and the controller need not know about that. Returns the present state, with
++ * 'inhibit' when it was in vain; then it is also kept for the log. */
++static ULONG MochaAwaitLines(MOCHA_SLOT *s, ULONG inhibit, BOOLEAN data)
++{
++    ULONG i, state;
++    for (i = 0;; ++i) {
++        state = SdhcReadRegisterUlong(&s->Host, SDHC_PRESENT_STATE);
++        if (state == MAXULONG) return state;
++        if (!(state & inhibit) && (!data || (state & SDHC_PS_DAT0_SIGNAL))) return state;
++        if (i == 5000 || !s->CardPresent) return s->Report.Interrupts = state | inhibit;
++        SdPortWait(10);
++    }
++}
++
++static VOID MochaResetLine(SDHC_EXTENSION *h, UCHAR line)
++{
++    ULONG i;
++    SdhcWriteRegisterUchar(h, SDHC_RESET, line);
++    for (i = 0; i < 100 && (SdhcReadRegisterUchar(h, SDHC_RESET) & line); ++i) SdPortWait(1000);
++}
++
++static NTSTATUS MochaPolledCommand(MOCHA_SLOT *s, ULONG index, ULONG flags, ULONG argument)
++{
++    if (MochaAwaitLines(s, SDHC_PS_CMD_INHIBIT, FALSE) & SDHC_PS_CMD_INHIBIT) return STATUS_DEVICE_BUSY;
++    SdhcWriteRegisterUlong(&s->Host, SDHC_INTERRUPT_STATUS, ~(ULONG)SDHC_IS_CARD_DETECT);
++    SdhcWriteRegisterUlong(&s->Host, SDHC_ARGUMENT, argument);
++    SdhcWriteRegisterUlong(&s->Host, SDHC_TRANSFER_MODE, (index << 8 | flags) << 16);
++    return MochaAwait(s, SDHC_IS_CMD_COMPLETE, 100);
++}
++
++/* After a transfer has failed, the card may still be sending, or waiting for data. The port only resets the controller's lines, and nobody
++ * else in Windows stops the card: it would not even answer the repetition. This ends when the card is ready for the next transfer. */
++static VOID MochaStopCard(MOCHA_SLOT *s)
++{
++    ULONG64 counter, begin;
++    ULONG i, card, interrupts = s->Report.Interrupts;
++    BOOLEAN ready = FALSE;
++    for (i = 0; i < 3 && !ready; ++i) {
++        MochaResetLine(&s->Host, SDHC_RESET_CMD);
++        MochaResetLine(&s->Host, SDHC_RESET_DAT);
++        /* CMD12. A card that is not transferring does not answer it. It may be busy for a while afterwards. */
++        if (NT_SUCCESS(MochaPolledCommand(s, 12, 0xdb, 0))) (VOID)MochaAwait(s, SDHC_IS_TRANSFER_COMPLETE, 1000);
++        MochaResetLine(&s->Host, SDHC_RESET_CMD);
++        MochaResetLine(&s->Host, SDHC_RESET_DAT);
++        begin = KeQueryInterruptTimePrecise(&counter);
++        do {
++            if (!NT_SUCCESS(MochaPolledCommand(s, 13, 0x1a, s->Rca))) break;
++            card = SdhcReadRegisterUlong(&s->Host, SDHC_RESPONSE);
++            ready = (card & 0x1f00) == 0x900; /* transfer state, ready for data */
++            if (ready || (card & 0x1e00) == 0xa00 || (card & 0x1e00) == 0xc00) break; /* or still sending or receiving */
++            SdPortWait(1000);
++        } while ((ULONG)(KeQueryInterruptTimePrecise(&counter) - begin) < 10000000);
++    }
++    s->Report.Interrupts = interrupts; /* those of the failure, not of these commands */
++}
++
++/* The buffer is not cached, so it is read in larger pieces and not word by word. */
++static BOOLEAN MochaSame(ULONG bytes)
++{
++    ULONG first[64], second[64], at, i, difference = 0;
++    for (at = 0; at < bytes; at += sizeof(first)) {
++        RtlCopyMemory(first, MochaDmaBuffer + at, sizeof(first));
++        RtlCopyMemory(second, MochaDmaBuffer + MOCHA_DMA_SECOND + at, sizeof(second));
++        for (i = 0; i < RTL_NUMBER_OF(first); ++i) difference |= first[i] ^ second[i];
++    }
++    return !difference;
++}
++
++/* One command for up to MOCHA_DMA_BLOCKS blocks between the card and this place in the buffer. */
++static NTSTATUS MochaDmaCommand(MOCHA_SLOT *s, ULONG index, ULONG argument, ULONG blocks, ULONG place)
++{
++    SDHC_EXTENSION *h = &s->Host;
++    ULONG mode = SDHC_TM_DMA_ENABLE;
++    if (index == 17 || index == 18) mode |= SDHC_TM_TRANSFER_READ;
++    if (index == 18 || index == 25) mode |= SDHC_TM_MULTIBLOCK | SDHC_TM_BLKCNT_ENABLE | SDHC_TM_AUTO_CMD12_ENABLE;
++    _DataSynchronizationBarrier(); /* What the CPU has written is in memory before the controller looks there. */
++    SdhcWriteRegisterUlong(h, SDHC_SYSADDR, MochaDmaAddress + place);
++    SdhcWriteRegisterUlong(h, SDHC_BLOCK_SIZE, blocks << 16 | MOCHA_DMA_LINE_512K | 512);
++    SdhcWriteRegisterUlong(h, SDHC_ARGUMENT, argument);
++    if (!s->CardPresent || s->TransferGeneration != s->MediaGeneration) return STATUS_NO_MEDIA_IN_DEVICE;
++    SdhcWriteRegisterUlong(h, SDHC_TRANSFER_MODE, (index << 8 | 0x3a) << 16 | mode);
++    return STATUS_PENDING;
++}
++
++/* Read the first 256 KiB of the card. The CPU's copy goes into the second place, the controller's into the first, and there every
++ * word was wrong before. */
++static NTSTATUS MochaTestRead(MOCHA_SLOT *s, MOCHA_TEST_STEP step)
++{
++    volatile ULONG *second = (PULONG)(MochaDmaBuffer + MOCHA_DMA_SECOND);
++    ULONG64 counter, begin;
++    ULONG piece[64], i, at;
++    NTSTATUS status;
++    s->Report.Step = step;
++    for (at = 0; step != MochaTestCpu && at < MOCHA_DMA_BLOCKS * 512; at += sizeof(piece)) {
++        RtlCopyMemory(piece, MochaDmaBuffer + MOCHA_DMA_SECOND + at, sizeof(piece));
++        for (i = 0; i < RTL_NUMBER_OF(piece); ++i) piece[i] = ~piece[i];
++        RtlCopyMemory(MochaDmaBuffer + at, piece, sizeof(piece));
++    }
++    if (MochaAwaitLines(s, MOCHA_BOTH_LINES, TRUE) & MOCHA_BOTH_LINES) return STATUS_DEVICE_BUSY;
++    SdhcWriteRegisterUlong(&s->Host, SDHC_INTERRUPT_STATUS, ~(ULONG)SDHC_IS_CARD_DETECT);
++    begin = KeQueryInterruptTimePrecise(&counter);
++    if (step == MochaTestCpu) {
++        SdhcWriteRegisterUlong(&s->Host, SDHC_BLOCK_SIZE, MOCHA_DMA_BLOCKS << 16 | 512);
++        SdhcWriteRegisterUlong(&s->Host, SDHC_ARGUMENT, 0);
++        SdhcWriteRegisterUlong(&s->Host, SDHC_TRANSFER_MODE, (18 << 8 | 0x3a) << 16 | SDHC_TM_TRANSFER_READ |
++                               SDHC_TM_MULTIBLOCK | SDHC_TM_BLKCNT_ENABLE | SDHC_TM_AUTO_CMD12_ENABLE);
++        status = MochaAwait(s, SDHC_IS_CMD_COMPLETE, 500);
++        for (at = 0; NT_SUCCESS(status) && at < MOCHA_DMA_BLOCKS * 128; at += 128) {
++            status = MochaAwait(s, SDHC_IS_BUFFER_READ_READY, 500);
++            for (i = 0; NT_SUCCESS(status) && i < 128; ++i) second[at + i] = SdhcReadRegisterUlong(&s->Host, SDHC_DATA_PORT);
++        }
++        if (NT_SUCCESS(status)) status = MochaAwait(s, SDHC_IS_TRANSFER_COMPLETE, 500);
++    } else {
++        status = MochaDmaCommand(s, 18, 0, MOCHA_DMA_BLOCKS, 0);
++        if (status == STATUS_PENDING) status = MochaAwait(s, SDHC_IS_CMD_COMPLETE | SDHC_IS_TRANSFER_COMPLETE, 500);
++    }
++    s->Report.Microseconds[step - 1] = (ULONG)(KeQueryInterruptTimePrecise(&counter) - begin) / 10;
++    if (!NT_SUCCESS(status) || step == MochaTestCpu) return status;
++    _DataSynchronizationBarrier();
++    return MochaSame(MOCHA_DMA_BLOCKS * 512) ? STATUS_SUCCESS : STATUS_DATA_ERROR;
++}
++
++/* Before Windows depends on anything faster, the same 256 KiB have to come out the same in every step: by the CPU, by DMA, and by DMA at
++ * 48 MHz. From the first step that fails on, nothing is used. Nothing is written to the card here. */
++static NTSTATUS MochaTest(MOCHA_SLOT *s, BOOLEAN fast)
++{
++    ULONG enabled, signalled;
++    NTSTATUS status, clock = STATUS_SUCCESS;
++    s->Tested = TRUE;
++    s->TestedGeneration = s->TransferGeneration = s->MediaGeneration;
++    s->Use = 0;
++    RtlZeroMemory(&s->Report, sizeof(s->Report));
++    MochaTakeInterrupts(s, &enabled, &signalled);
++    status = MochaTestRead(s, MochaTestCpu);
++    if (NT_SUCCESS(status)) status = MochaTestRead(s, MochaTestDma);
++    if (NT_SUCCESS(status)) {
++        s->Use = s->Speed > 1 ? MOCHA_USE_DMA_READ | MOCHA_USE_DMA_WRITE : MOCHA_USE_DMA_READ;
++        if (fast) {
++            status = MochaClock(s, MOCHA_FAST_KHZ);
++            if (NT_SUCCESS(status)) status = MochaTestRead(s, MochaTestFast);
++            if (NT_SUCCESS(status)) {
++                s->Use |= MOCHA_USE_FAST;
++            } else {
++                /* The clock must not change while the lines are still busy. */
++                MochaResetLine(&s->Host, SDHC_RESET_CMD);
++                MochaResetLine(&s->Host, SDHC_RESET_DAT);
++                clock = MochaClock(s, MOCHA_MAX_KHZ);
++            }
++        }
++    }
++    s->Report.Status = status;
++    if (!NT_SUCCESS(status)) MochaStopCard(s);
++    MochaReturnInterrupts(s, enabled, signalled);
++    MochaTell(s, MochaTested);
++    return clock;
++}
++
++/* The caller holds RequestLock. The port runs its error recovery next, and MochaRecover does the rest there. Returns the status for the port. */
++static NTSTATUS MochaNoteFailure(MOCHA_SLOT *s, PSDPORT_REQUEST r, NTSTATUS status, BOOLEAN expired)
++{
++    UCHAR blamed = 0, failure = expired ? MochaTransferStuck : MochaTransferFailed;
++    if (!s->CardPresent || s->TransferGeneration != s->MediaGeneration) return status;
++    switch (status) {
++    case STATUS_DEVICE_BUSY:
++        /* The card itself is busy for so long, and that is not because of the speed. MochaRecover waits for it. When it happens between
++         * two commands of one request, it would happen again with every repetition: the CPU needs only one command. */
++        if (!(SdhcReadRegisterUlong(&s->Host, SDHC_PRESENT_STATE) & SDHC_PS_DAT0_SIGNAL)) {
++            if (r->Type == SdRequestTypeStartTransfer) blamed = s->Reading ? MOCHA_USE_DMA_READ : MOCHA_USE_DMA_WRITE;
++            break;
++        }
++        /* fall through */
++    case STATUS_IO_TIMEOUT: case STATUS_CRC_ERROR: case STATUS_DEVICE_DATA_ERROR: case STATUS_DEVICE_PROTOCOL_ERROR:
++    case STATUS_IO_DEVICE_ERROR: case STATUS_DATA_ERROR:
++        if (s->Khz == MOCHA_FAST_KHZ) blamed = MOCHA_USE_FAST;
++        if (s->Dma) blamed |= MOCHA_USE_DMA_READ | MOCHA_USE_DMA_WRITE;
++        break;
++    case STATUS_MEDIA_WRITE_PROTECTED: case STATUS_ACCESS_DENIED: break; /* The card has refused, but it may still wait for the data. */
++    default: return status; /* a full reset, or a request that was never sent */
++    }
++    if (r->Type == SdRequestTypeCommandNoTransfer) {
++        if (!blamed) return status; /* Not every card answers every command. */
++        failure = MochaCommandFailed;
++    }
++    if (failure > s->Failure) s->Failure = failure;
++    s->Blamed = blamed;
++    if (expired) s->Report.Interrupts = 0;
++    s->Report.Status = status;
++    s->Report.Command = r->Command.Index;
++    s->Report.Argument = r->Command.Argument;
++    s->Report.Blocks = r->Command.BlockCount;
++    /* Windows repeats a transfer that has run out of time; this has been seen. The true reason goes into the log. */
++    return failure != MochaCommandFailed && (blamed || status == STATUS_DEVICE_BUSY) ? STATUS_IO_TIMEOUT : status;
++}
++
++/* The port's error recovery has just reset the lines, at PASSIVE_LEVEL. After a failure at 48 MHz the next try is at 24 MHz, after one there
++ * the CPU moves the data. When a transfer got stuck or its data were wrong, both at once. This holds until the next start of Windows or the
++ * next card. A card that has come since then belongs to another thread of the port. */
++static VOID MochaRecover(MOCHA_SLOT *s)
++{
++    ULONG enabled, signalled, before = s->Use;
++    UCHAR failure = s->Failure, blamed = s->Blamed;
++    s->Failure = MochaNoFailure;
++    if (!s->CardPresent || s->TransferGeneration != s->MediaGeneration || !s->Rca || KeGetCurrentIrql() > APC_LEVEL) return;
++    if (failure != MochaTransferStuck && (blamed & MOCHA_USE_FAST)) blamed = MOCHA_USE_FAST;
++    s->Use &= ~(ULONG)blamed;
++    MochaTakeInterrupts(s, &enabled, &signalled);
++    if (blamed & MOCHA_USE_FAST) (VOID)MochaClock(s, MOCHA_MAX_KHZ);
++    if (failure != MochaCommandFailed) MochaStopCard(s);
++    MochaReturnInterrupts(s, enabled, signalled);
++    if (before != s->Use) MochaTell(s, MochaSlowedDown);
++}
++
++NTSTATUS MochaSetClock(MOCHA_SLOT *s, ULONG khz)
++{
++    /* SDPORT requests the CSD 50 MHz ceiling even after selecting Normal speed. */
++    BOOLEAN fast = khz == MOCHA_FAST_KHZ && s->PortFast && s->CardFast;
++    NTSTATUS status;
++    if (khz == MOCHA_FAST_KHZ) khz = MOCHA_MAX_KHZ;
++    if (khz > MOCHA_MAX_KHZ) return STATUS_NOT_SUPPORTED;
++    status = MochaClock(s, khz);
++    /* The rest is for the final clock of a card that has been selected. */
++    if (!NT_SUCCESS(status) || khz != MOCHA_MAX_KHZ || !s->Speed || !s->Rca || !s->CardCountsBlocks || !s->CardPresent ||
++        (SdhcReadRegisterUchar(&s->Host, SDHC_HOST_CONTROL) & (SDHC_HC_DATA_WIDTH_4BIT | SDHC_HC_DMA_SELECT_MASK)) != SDHC_HC_DATA_WIDTH_4BIT ||
++        KeGetCurrentIrql() > APC_LEVEL) return status;
++    if (!s->Tested || s->TestedGeneration != s->MediaGeneration) return MochaTest(s, fast);
++    return fast && (s->Use & MOCHA_USE_FAST) ? MochaClock(s, MOCHA_FAST_KHZ) : status;
++}
++
+ /* The caller holds RequestLock and owns r. Publish the phase result before letting
+  * the port re-enter on another processor. 15035 queues one completion DPC per slot. */
+ static VOID MochaCompleteLocked(MOCHA_SLOT *s, PSDPORT_REQUEST r, NTSTATUS status, KIRQL oldIrql)
+@@ -253,6 +628,7 @@
+      * then finishes the request. A card pull, a late interrupt or a full reset in between must not. */
+     BOOLEAN expired = r->Status == STATUS_IO_TIMEOUT;
+     if (expired) status = STATUS_IO_TIMEOUT;
++    if (s->Speed && !NT_SUCCESS(status) && status != STATUS_MORE_PROCESSING_REQUIRED) status = MochaNoteFailure(s, r, status, expired);
+     if (s->TransferRequest == r && (!s->Remaining ||
+         (!NT_SUCCESS(status) && status != STATUS_MORE_PROCESSING_REQUIRED))) {
+         s->TransferRequest = NULL;
+@@ -305,6 +681,14 @@
+     active = h->OutstandingRequests[0];
+     s->Remaining = 0;
+     s->EarlyEvents = 0;
++    if (type == SdResetTypeAll) {
++        /* The card starts again as well. */
++        s->Rca = 0;
++        s->CardCountsBlocks = s->CardFast = s->PortFast = FALSE;
++        s->Failure = MochaNoFailure;
++    } else if (active && s->Speed) {
++        MochaNoteFailure(s, active, STATUS_IO_TIMEOUT, TRUE);
++    }
+     s->TransferStatus = interrupted; /* A queued StartTransfer still owns its completion. */
+     if (type != SdResetTypeAll) {
+         /* Only the error recovery of 15035 sdport resets the lines, and it finishes the failed request
+@@ -317,6 +701,8 @@
+     }
+     if (active) MochaCompleteLocked(s, active, interrupted, oldIrql);
+     else KeReleaseSpinLock(&s->RequestLock, oldIrql);
++    /* The port resets the command line first, and after a transfer the data lines as well. */
++    if (s->Failure && i != 100 && (type == SdResetTypeDat || s->Failure == MochaCommandFailed)) MochaRecover(s);
+     return i == 100 ? STATUS_IO_TIMEOUT : STATUS_SUCCESS;
+ }
+ 
+@@ -344,7 +730,12 @@
+         if (op->Parameters.BusWidth == SdBusWidth4Bit) ctrl |= SDHC_HC_DATA_WIDTH_4BIT;
+         SdhcWriteRegisterUchar(h, SDHC_HOST_CONTROL, ctrl);
+         return STATUS_SUCCESS;
+-    case SdSetBusSpeed: return op->Parameters.BusSpeed == SdBusSpeedNormal ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
++    case SdSetBusSpeed:
++        /* T124 leaves the controller's own high-speed bit alone, as the firmware does. Only the card changes its timing. */
++        if (op->Parameters.BusSpeed != SdBusSpeedNormal && (op->Parameters.BusSpeed != SdBusSpeedHigh || s->Speed < MOCHA_FULL_SPEED))
++            return STATUS_NOT_SUPPORTED;
++        s->PortFast = op->Parameters.BusSpeed == SdBusSpeedHigh;
++        return STATUS_SUCCESS;
+     case SdSetSignalingVoltage:
+         if (op->Parameters.SignalingVoltage != SdSignalingVoltage33) return STATUS_NOT_SUPPORTED;
+         return (SdhcReadRegisterUshort(h, SDHC_HOST_CONTROL2) & SDHC_HC2_1_8V_SIGNALING) ? STATUS_DEVICE_CONFIGURATION_ERROR : STATUS_SUCCESS;
+@@ -407,6 +798,88 @@
+     return TRUE;
+ }
+ 
++static BOOLEAN MochaCanUseDma(MOCHA_SLOT *s, PSDPORT_COMMAND c)
++{
++    BOOLEAN several = c->TransferType == SdTransferTypeMultiBlock && c->UseAutoCmd12;
++    if (!s->CardCountsBlocks || c->BlockSize != 512) return FALSE;
++    if (c->TransferDirection == SdTransferDirectionRead)
++        return (s->Use & MOCHA_USE_DMA_READ) && ((c->Index == 17 && c->TransferType == SdTransferTypeSingleBlock) || (c->Index == 18 && several));
++    return (s->Use & MOCHA_USE_DMA_WRITE) && ((c->Index == 24 && c->TransferType == SdTransferTypeSingleBlock) || (c->Index == 25 && several));
++}
++
++/* When the controller moves the data, a single block needs no interrupt. */
++static VOID MochaBlockInterrupts(MOCHA_SLOT *s, BOOLEAN wanted)
++{
++    ULONG enabled = SdhcReadRegisterUlong(&s->Host, SDHC_INTERRUPT_STATUS_ENABLE);
++    if (!(enabled & SDHC_IS_CMD_COMPLETE)) return; /* The port has switched them all off. */
++    enabled = wanted ? enabled | MOCHA_PIO_EVENTS : enabled & ~(ULONG)MOCHA_PIO_EVENTS;
++    SdhcWriteRegisterUlong(&s->Host, SDHC_INTERRUPT_STATUS_ENABLE, enabled);
++    SdhcWriteRegisterUlong(&s->Host, SDHC_INTERRUPT_SIGNAL_ENABLE, enabled);
++}
++
++/* Send the command for the next part of a transfer, or the one that reads back the part that was just written. */
++static NTSTATUS MochaNextPart(MOCHA_SLOT *s, PSDPORT_REQUEST r)
++{
++    PSDPORT_COMMAND c = &r->Command;
++    ULONG i, index = c->Index, place = 0;
++    r->RequiredEvents = SDHC_IS_CMD_COMPLETE | SDHC_IS_TRANSFER_COMPLETE;
++    if (s->Checking) {
++        index = index == 24 ? 17 : 18;
++        place = MOCHA_DMA_SECOND;
++    } else {
++        s->Chunk = s->Remaining > MOCHA_DMA_BLOCKS ? MOCHA_DMA_BLOCKS : s->Remaining;
++    }
++    if (s->Reading || s->Checking) {
++        s->Mark = s->Mark * 1664525 + 1013904223;
++        for (i = 0; i < s->Chunk; ++i) *(volatile ULONG *)(MochaDmaBuffer + place + i * 512 + 508) = s->Mark;
++        ++s->Report.Reads;
++    } else {
++        RtlCopyMemory(MochaDmaBuffer, c->DataBuffer, s->Chunk * 512);
++        ++s->Report.Writes;
++    }
++    return MochaDmaCommand(s, index, c->Argument + s->Done, s->Chunk, place);
++}
++
++/* StartTransfer: a part of the transfer has gone through the buffer. */
++static NTSTATUS MochaDmaStep(MOCHA_SLOT *s, PSDPORT_REQUEST r)
++{
++    PSDPORT_COMMAND c = &r->Command;
++    ULONG i, place = s->Checking ? MOCHA_DMA_SECOND : 0, bytes = s->Chunk * 512;
++    if (!s->CardPresent || s->TransferGeneration != s->MediaGeneration) return STATUS_NO_MEDIA_IN_DEVICE;
++    if (!NT_SUCCESS(s->TransferStatus)) return s->TransferStatus;
++    if (!s->Remaining || !c->DataBuffer || c->TransferMethod != SdTransferMethodPio || c->BlockSize != 512 || c->BlockCount != s->Remaining ||
++        c->TransferDirection != (s->Reading ? SdTransferDirectionRead : SdTransferDirectionWrite)) return STATUS_INVALID_PARAMETER;
++    _DataSynchronizationBarrier();
++    if (s->Reading || s->Checking) {
++        for (i = 0; i < s->Chunk; ++i) {
++            if (*(volatile ULONG *)(MochaDmaBuffer + place + i * 512 + 508) != s->Mark) continue;
++            s->Failure = MochaTransferStuck; /* The controller says that it has stored this block, but it has not. */
++            return STATUS_DATA_ERROR;
++        }
++    }
++    if (s->Reading) {
++        RtlCopyMemory(c->DataBuffer, MochaDmaBuffer, bytes);
++    } else if (s->Checking) {
++        if (!MochaSame(bytes)) {
++            s->Failure = MochaTransferStuck; /* Something else is on the card than what was sent. */
++            return STATUS_DATA_ERROR;
++        }
++        s->Checking = FALSE;
++        if (++s->Report.Checked == MOCHA_CHECKED_WRITES) MochaTell(s, MochaWritesChecked);
++    } else if (s->Report.Checked < MOCHA_CHECKED_WRITES) {
++        s->Checking = TRUE;
++    }
++    if (!s->Checking) {
++        s->Done += s->Chunk;
++        c->BlockCount = s->Remaining -= s->Chunk;
++        if (!s->Remaining) return STATUS_SUCCESS;
++        c->DataBuffer += bytes;
++    }
++    if (MochaAwaitLines(s, MOCHA_BOTH_LINES, TRUE) & MOCHA_BOTH_LINES) return STATUS_DEVICE_BUSY;
++    r->Status = STATUS_MORE_PROCESSING_REQUIRED;
++    return MochaNextPart(s, r);
++}
++
+ static NTSTATUS MochaSend(MOCHA_SLOT *s, PSDPORT_REQUEST r)
+ {
+     PSDPORT_COMMAND c = &r->Command;
+@@ -449,7 +922,7 @@
+     } else if (c->TransferType != SdTransferTypeNone && c->TransferType != SdTransferTypeUndefined) {
+         return STATUS_INVALID_PARAMETER;
+     }
+-    state = SdhcReadRegisterUlong(h, SDHC_PRESENT_STATE);
++    state = s->Speed ? MochaAwaitLines(s, inhibit, data && s->Use) : SdhcReadRegisterUlong(h, SDHC_PRESENT_STATE);
+     if (!s->CardPresent || generation != s->MediaGeneration) return STATUS_NO_MEDIA_IN_DEVICE;
+     if (state == MAXULONG) return STATUS_DEVICE_NOT_CONNECTED;
+     if (state & inhibit) return STATUS_DEVICE_BUSY;
+@@ -458,12 +931,22 @@
+     r->Status = STATUS_SUCCESS;
+     r->RequiredEvents = SDHC_IS_CMD_COMPLETE;
+     if ((flags & 3) == 3) r->RequiredEvents |= SDHC_IS_TRANSFER_COMPLETE;
++    s->Dma = FALSE;
++    if (c->Index == 0) s->Rca = 0;
++    if (c->Index == 7) s->Rca = c->Argument & 0xffff0000UL;
+     if (data) {
+         s->TransferRequest = r;
+         s->TransferStatus = STATUS_SUCCESS;
+         s->Remaining = c->BlockCount;
+         s->BlockSize = c->BlockSize;
+         s->Reading = c->TransferDirection == SdTransferDirectionRead;
++        s->Dma = MochaCanUseDma(s, c);
++        if (s->Speed) MochaBlockInterrupts(s, !s->Dma);
++        if (s->Dma) {
++            s->Done = 0;
++            s->Checking = FALSE;
++            return MochaNextPart(s, r);
++        }
+         r->RequiredEvents |= s->Reading ? SDHC_IS_BUFFER_READ_READY : SDHC_IS_BUFFER_WRITE_READY;
+         SdhcWriteRegisterUlong(h, SDHC_BLOCK_SIZE, ((ULONG)c->BlockCount << 16) | c->BlockSize);
+     }
+@@ -499,6 +982,8 @@
+         }
+     }
+     if (!s->CardPresent || s->TransferGeneration != s->MediaGeneration) return STATUS_NO_MEDIA_IN_DEVICE;
++    /* The card's answer to CMD6, to a switch and not to a question: function 1 of group 1 is the high-speed mode. */
++    if (read && c->Index == 6 && c->BlockSize == 64 && (c->Argument & 0x80000000UL)) s->CardFast = (c->DataBuffer[16] & 0x0f) == 1;
+     s->Remaining = --c->BlockCount;
+     if (s->Remaining) {
+         c->DataBuffer += c->BlockSize;
+@@ -543,7 +1028,7 @@
+     }
+     switch (r->Type) {
+     case SdRequestTypeCommandNoTransfer: case SdRequestTypeCommandWithTransfer: status = MochaSend(s, r); break;
+-    case SdRequestTypeStartTransfer: status = MochaPio(s, r); break;
++    case SdRequestTypeStartTransfer: status = s->Dma ? MochaDmaStep(s, r) : MochaPio(s, r); break;
+     default: status = STATUS_NOT_SUPPORTED; break;
+     }
+     if (status == STATUS_PENDING) KeReleaseSpinLock(&s->RequestLock, oldIrql);
+@@ -567,6 +1052,7 @@
+     if (errors) {
+         status = SdhcConvertErrorToStatus((USHORT)errors);
+         if (NT_SUCCESS(status)) status = STATUS_IO_DEVICE_ERROR;
++        s->Report.Interrupts = errors << 16 | (events & 0xffff);
+     }
+     if (s->Host.OutstandingRequests[0] != r) {
+         /* A phase was completed and SDPORT has yet to issue its continuation.
+@@ -581,7 +1067,8 @@
+     /* A queued hardware completion may arrive after passive removal and reinsertion. */
+     if (NT_SUCCESS(status) && (!s->CardPresent || s->TransferGeneration != s->MediaGeneration))
+         status = STATUS_NO_MEDIA_IN_DEVICE;
+-    if (NT_SUCCESS(status) && (events & SDHC_IS_CMD_COMPLETE) && r->Type == SdRequestTypeCommandWithTransfer &&
++    if (NT_SUCCESS(status) && (events & SDHC_IS_CMD_COMPLETE) &&
++        (r->Type == SdRequestTypeCommandWithTransfer || (r->Type == SdRequestTypeStartTransfer && s->Dma)) &&
+         (r->Command.ResponseType == SdResponseTypeR1 || r->Command.ResponseType == SdResponseTypeR1B)) {
+         cardStatus = SdhcReadRegisterUlong(&s->Host, SDHC_RESPONSE);
+         if (cardStatus & ((1UL << 26) | (1UL << 15))) status = STATUS_MEDIA_WRITE_PROTECTED;
+@@ -602,9 +1089,33 @@
+     MochaCompleteLocked(s, r, status, oldIrql);
+ }
+ 
++static ULONG MochaReadSpeed(PUNICODE_STRING service)
++{
++    static const WCHAR name[] = L"Speed";
++    struct {
++        KEY_VALUE_PARTIAL_INFORMATION Value;
++        ULONG More;
++    } data;
++    OBJECT_ATTRIBUTES attributes;
++    UNICODE_STRING value = { sizeof(name) - sizeof(WCHAR), sizeof(name), (PWSTR)name };
++    ULONG length, speed = 0;
++    HANDLE key;
++    InitializeObjectAttributes(&attributes, service, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
++    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_READ, &attributes))) return speed;
++    if (NT_SUCCESS(ZwQueryValueKey(key, &value, KeyValuePartialInformation, &data, sizeof(data), &length)) &&
++        data.Value.Type == REG_DWORD && data.Value.DataLength == sizeof(ULONG)) {
++        RtlCopyMemory(&speed, data.Value.Data, sizeof(speed));
++        if (speed > MOCHA_FULL_SPEED) speed = MOCHA_FULL_SPEED;
++    }
++    ZwClose(key);
++    return speed;
++}
++
+ NTSTATUS DriverEntry(PVOID driver, PVOID registry)
+ {
+     SDPORT_INITIALIZATION_DATA init = {0};
++    /* The copy for crash dumps starts at a high IRQL and gets no driver object. It has no registry, and MochaInitialize refuses it. */
++    if (driver && KeGetCurrentIrql() == PASSIVE_LEVEL) MochaSpeed = MochaReadSpeed(registry);
+     init.StructureSize = sizeof(init);
+     init.PrivateExtensionSize = sizeof(MOCHA_SLOT);
+     init.GetSlotCount = MochaGetSlotCount;
+--- a/windows-desktop/sdmmc3-driver/test_driver.py
++++ b/windows-desktop/sdmmc3-driver/test_driver.py
+@@ -143,6 +143,14 @@
+             check(self.irql == 0 and a == self.event,'invalid IRQL or wait object')
+         elif name == 'PsIsSystemThread':
+             result = 1
++        elif name == 'ZwOpenKey':
++            check(self.irql == 0 and b == 0x20019,'service key')
++            self.put(a,0x44)
++        elif name == 'ZwQueryValueKey':
++            check(self.irql == 0 and a == 0x44 and c == 2,'service value')
++            result = 0xc0000034  # no "Speed": everything as before
++        elif name == 'ZwClose':
++            check(a == 0x44,'service handle')
+         elif name == 'IoSetDevicePropertyData':
+             check(self.irql == 0 and a == PORT_OBJECT+0x90,'initialization report on a wrong device or IRQL')
+         elif name not in ('KeInitializeEvent','ObfDereferenceObject','SdPortWait','KeGetCurrentThread'):

@@ -1,0 +1,60 @@
+--- display.c
++++ display.c
+@@ -2,23 +2,19 @@
+ #include "binding.h"
+ #include <dxgi.h>
+ #include <d3d11.h>
+-#include <d3dcompiler.h>
++#include "bytecode/shaders.h"
+ 
+ static const GUID factory_iid = {0x770aae78,0xf26f,0x4dba,{0xa8,0x29,0x25,0x3c,0x83,0xd1,0xb3,0x87}};
+ static const GUID device_iid = {0x54ec77fa,0x1377,0x44e6,{0x8c,0x32,0x88,0xfd,0x5f,0x44,0xc8,0x4c}};
+-static const char vs_text[] = "float4 main(uint i:SV_VertexID):SV_Position { return float4(i==1?3:-1,i==2?-3:1,0,1); }";
+-static const char ps_text[] = "float4 main():SV_Target { return float4(1,0,0,1); }";
+ 
+ static int draw_adapter(IDXGIAdapter1 *adapter, const DXGI_ADAPTER_DESC1 *expected) {
+     struct board_binding before, after;
+     if(!board_bound(expected->AdapterLuid,NULL,&before)) return 2;
+     HMODULE d3d=LoadLibraryExW(L"d3d11.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
+-    HMODULE compiler=LoadLibraryExW(L"d3dcompiler_47.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
+     PFN_D3D11_CREATE_DEVICE create=d3d?(PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(d3d,"D3D11CreateDevice"):NULL;
+-    pD3DCompile compile=compiler?(pD3DCompile)(void *)GetProcAddress(compiler,"D3DCompile"):NULL;
+     ID3D11Device *dev=NULL; ID3D11DeviceContext *ctx=NULL; IDXGIDevice *dxdev=NULL; IDXGIAdapter *actual=NULL;
+     ID3D11Texture2D *target=NULL,*staging=NULL; ID3D11RenderTargetView *view=NULL; ID3D11RasterizerState *raster=NULL;
+-    ID3DBlob *vsb=NULL,*psb=NULL; ID3D11VertexShader *vs=NULL; ID3D11PixelShader *ps=NULL;
++    ID3D11VertexShader *vs=NULL; ID3D11PixelShader *ps=NULL;
+     HRESULT hr=E_FAIL; const char *stage="runtime"; int rc=4;
+     const D3D_FEATURE_LEVEL levels[]={D3D_FEATURE_LEVEL_11_0,D3D_FEATURE_LEVEL_10_1,D3D_FEATURE_LEVEL_10_0};
+     D3D_FEATURE_LEVEL got=0; DXGI_ADAPTER_DESC desc;
+@@ -26,17 +22,15 @@
+     D3D11_TEXTURE2D_DESC td={0}; D3D11_RASTERIZER_DESC rd={0};
+     D3D11_VIEWPORT vp={0,0,4,4,0,1}; D3D11_RECT scissor={0,0,2,2}; D3D11_MAPPED_SUBRESOURCE mapping={0};
+ #define CHECK_AT(name,call) do { stage=(name);hr=(call);if(FAILED(hr))goto end; } while(0)
+-    if(!create || !compile) {rc=2;hr=HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);goto end;}
++    if(!create) {rc=2;hr=HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);goto end;}
+     CHECK_AT("create_device",create((IDXGIAdapter*)adapter,D3D_DRIVER_TYPE_UNKNOWN,NULL,0,levels,3,D3D11_SDK_VERSION,&dev,&got,&ctx));
+     CHECK_AT("device_identity",ID3D11Device_QueryInterface(dev,&device_iid,(void**)&dxdev));
+     CHECK_AT("get_adapter",IDXGIDevice_GetAdapter(dxdev,&actual));
+     CHECK_AT("read_adapter",IDXGIAdapter_GetDesc(actual,&desc));
+     report("draw.device_vendor=0x%04x device=0x%04x luid=%08lx:%08lx feature=0x%x",desc.VendorId,desc.DeviceId,(DWORD)desc.AdapterLuid.HighPart,desc.AdapterLuid.LowPart,(unsigned)got);
+     if(!local_nvidia(desc.VendorId,expected->Flags) || desc.DeviceId!=expected->DeviceId || desc.AdapterLuid.LowPart!=expected->AdapterLuid.LowPart || desc.AdapterLuid.HighPart!=expected->AdapterLuid.HighPart) {stage="adapter_mismatch";hr=E_FAIL;goto end;}
+-    CHECK_AT("compile_vs",compile(vs_text,sizeof(vs_text)-1,NULL,NULL,NULL,"main","vs_4_0",0,0,&vsb,NULL));
+-    CHECK_AT("compile_ps",compile(ps_text,sizeof(ps_text)-1,NULL,NULL,NULL,"main","ps_4_0",0,0,&psb,NULL));
+-    CHECK_AT("create_vs",ID3D11Device_CreateVertexShader(dev,ID3D10Blob_GetBufferPointer(vsb),ID3D10Blob_GetBufferSize(vsb),NULL,&vs));
+-    CHECK_AT("create_ps",ID3D11Device_CreatePixelShader(dev,ID3D10Blob_GetBufferPointer(psb),ID3D10Blob_GetBufferSize(psb),NULL,&ps));
++    CHECK_AT("create_vs",ID3D11Device_CreateVertexShader(dev,MochaVS,sizeof(MochaVS),NULL,&vs));
++    CHECK_AT("create_ps",ID3D11Device_CreatePixelShader(dev,MochaPS,sizeof(MochaPS),NULL,&ps));
+     td.Width=td.Height=4;td.MipLevels=td.ArraySize=1;td.Format=DXGI_FORMAT_R8G8B8A8_UNORM;td.SampleDesc.Count=1;
+     td.Usage=D3D11_USAGE_DEFAULT;td.BindFlags=D3D11_BIND_RENDER_TARGET;
+     CHECK_AT("render_texture",ID3D11Device_CreateTexture2D(dev,&td,NULL,&target));
+@@ -65,9 +59,8 @@
+     if(ctx) ID3D11DeviceContext_ClearState(ctx);
+ #define DROP(type,x) do { if(x) type##_Release(x); } while(0)
+     DROP(ID3D11RasterizerState,raster);DROP(ID3D11RenderTargetView,view);DROP(ID3D11Texture2D,staging);DROP(ID3D11Texture2D,target);
+-    DROP(ID3D11PixelShader,ps);DROP(ID3D11VertexShader,vs);DROP(ID3D10Blob,psb);DROP(ID3D10Blob,vsb);
++    DROP(ID3D11PixelShader,ps);DROP(ID3D11VertexShader,vs);
+     DROP(IDXGIAdapter,actual);DROP(IDXGIDevice,dxdev);DROP(ID3D11DeviceContext,ctx);DROP(ID3D11Device,dev);
+-    if(compiler) FreeLibrary(compiler);
+     if(d3d) FreeLibrary(d3d);
+     return rc;
+ }

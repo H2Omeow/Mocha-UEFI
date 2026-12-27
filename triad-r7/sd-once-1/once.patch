@@ -1,0 +1,65 @@
+--- a/windows-desktop/sdmmc3-driver/mochasd3.c
++++ b/windows-desktop/sdmmc3-driver/mochasd3.c
+@@ -620,15 +620,40 @@
+     return fast && (s->Use & MOCHA_USE_FAST) ? MochaClock(s, MOCHA_FAST_KHZ) : status;
+ }
+ 
++/* sdport.sys of 15035 starts a timer for every phase of a request before it calls the driver (0x314c): 1 s for a command,
++ * 10 s for data. When it runs out, the port finishes the request itself, without looking whether an end is already waiting
++ * for its DPC, or an error for the worker thread that recovers from it. The IRP is then completed twice: bug check 0xA or
++ * 0x44. So whoever finishes a phase stops its timer first; only one of the two can win that.
++ *
++ * TRUE: the timer is stopped, or there is none, and the driver must finish the phase. FALSE: the timer was first, and the
++ * port finishes the request. These offsets are not public, so they only count when they hold what 15035 puts there. */
++#define PORT_REQUEST_SLOT 0x94
++#define PORT_REQUEST_TIMER 0xa8
++#define PORT_REQUEST_TIMER_DPC 0xd8
++#define PORT_SLOT_WITHOUT_TIMERS 0xae0
++#define TIMER_OBJECT 8
++#define DPC_OBJECT 0x13
++
++static BOOLEAN MochaClaim(PSDPORT_REQUEST r)
++{
++    PUCHAR port = (PUCHAR)r, slot;
++    PKTIMER timer = (PKTIMER)(port + PORT_REQUEST_TIMER);
++    PKDPC dpc = (PKDPC)(port + PORT_REQUEST_TIMER_DPC);
++    /* Only the timer puts this status into an active request. A card pull, a late interrupt or a full reset comes too late. */
++    if (r->Status == STATUS_IO_TIMEOUT) return FALSE;
++    if (timer->Header.Type != TIMER_OBJECT || dpc->Type != DPC_OBJECT || dpc->DeferredContext != r) return TRUE;
++    slot = *(PUCHAR *)(port + PORT_REQUEST_SLOT);
++    if (slot && slot[PORT_SLOT_WITHOUT_TIMERS]) return TRUE; /* the port polls, and does not start any */
++    return KeCancelTimer(timer);
++}
++
+ /* The caller holds RequestLock and owns r. Publish the phase result before letting
+  * the port re-enter on another processor. 15035 queues one completion DPC per slot. */
+ static VOID MochaCompleteLocked(MOCHA_SLOT *s, PSDPORT_REQUEST r, NTSTATUS status, KIRQL oldIrql)
+ {
+-    /* Only the port's own request timer puts this status into an active request, and its error recovery
+-     * then finishes the request. A card pull, a late interrupt or a full reset in between must not. */
+-    BOOLEAN expired = r->Status == STATUS_IO_TIMEOUT;
+-    if (expired) status = STATUS_IO_TIMEOUT;
+-    if (s->Speed && !NT_SUCCESS(status) && status != STATUS_MORE_PROCESSING_REQUIRED) status = MochaNoteFailure(s, r, status, expired);
++    BOOLEAN mine = MochaClaim(r);
++    if (!mine) status = STATUS_IO_TIMEOUT; /* the timer writes the same */
++    if (s->Speed && !NT_SUCCESS(status) && status != STATUS_MORE_PROCESSING_REQUIRED) status = MochaNoteFailure(s, r, status, !mine);
+     if (s->TransferRequest == r && (!s->Remaining ||
+         (!NT_SUCCESS(status) && status != STATUS_MORE_PROCESSING_REQUIRED))) {
+         s->TransferRequest = NULL;
+@@ -639,7 +664,7 @@
+     r->Status = status;
+     s->Host.OutstandingRequests[0] = NULL;
+     KeReleaseSpinLock(&s->RequestLock, oldIrql);
+-    if (!expired) SdPortCompleteRequest(r, status);
++    if (mine) SdPortCompleteRequest(r, status);
+ }
+ 
+ static NTSTATUS MochaReset(MOCHA_SLOT *s, SDPORT_RESET_TYPE type)
+@@ -1007,6 +1032,7 @@
+     NTSTATUS status;
+     KIRQL oldIrql;
+     if (!ReadAcquire(&s->Ready)) {
++        if (!MochaClaim(r)) return STATUS_PENDING;
+         r->RequiredEvents = 0;
+         r->Status = STATUS_DEVICE_NOT_READY;
+         SdPortCompleteRequest(r, r->Status);

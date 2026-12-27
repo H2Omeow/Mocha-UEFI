@@ -1,0 +1,99 @@
+--- a/audio-speaker/board.c
++++ b/audio-speaker/board.c
+@@ -9,6 +9,7 @@
+ #define DMA_CSR (DMA_EOC | (1u << 28) | (1u << 21) | (1u << 16))
+ #define TX_FIFO_BUS 0x7030000cu
+ #define CIF_STEREO_S16 0x00113300u
++C_ASSERT(MOCHA_PREFETCH_BYTES==MOCHA_FIFO_BYTES+MOCHA_BURST_BYTES);
+ /* Between a cold StartEngine and the restart at the end of RUN the engine runs
+  * only so that its rate can be measured; the client is not notified. One device. */
+ static BOOLEAN Priming;
+@@ -483,6 +484,7 @@
+     MmBuildMdlForNonPagedPool(b->mdl);
+     b->bytes=size; b->period=period; b->notifyStride=stride; b->allocation=allocation;
+     b->callback=periods ? callback : NULL; b->cookie=cookie;
++    MochaDiag.ring[0]=requested; MochaDiag.ring[1]=periods; MochaDiag.ring[2]=size;
+     *mdl=b->mdl; *bytes=size; *cache=MmNonCached;
+     status=STATUS_SUCCESS;
+ done:
+--- a/audio-speaker/codec.c
++++ b/audio-speaker/codec.c
+@@ -389,8 +389,10 @@
+ VOID MochaDiagBegin(VOID)
+ {
+     ULONG seq=MochaDiag.seq, a=MochaDiag.coldStarts, b=MochaDiag.resumes, c=MochaDiag.pauses, d=MochaDiag.stops;
++    ULONG r0=MochaDiag.ring[0], r1=MochaDiag.ring[1], r2=MochaDiag.ring[2];
+     RtlZeroMemory(&MochaDiag,sizeof(MochaDiag));
+     MochaDiag.seq=seq; MochaDiag.coldStarts=a; MochaDiag.resumes=b; MochaDiag.pauses=c; MochaDiag.stops=d;
++    MochaDiag.ring[0]=r0; MochaDiag.ring[1]=r1; MochaDiag.ring[2]=r2;
+ }
+ VOID MochaDiagFail(ULONG file, ULONG line, NTSTATUS status)
+ {
+@@ -449,7 +451,7 @@
+     static WCHAR key[]=L"MochaAud\\Diag";
+     static const PCWSTR names[]={L"LastOther",L"LastRun",L"Monitor"};
+     if (kind>2) return;
+-    MochaDiag.magic=0x3747444d; /* "MDG7" */
++    MochaDiag.magic=0x3847444d; /* "MDG8" */
+     MochaDiag.seq++;
+     MochaDiag.next=next;
+     MochaDiag.status=(ULONG)status;
+--- a/audio-speaker/mocha_speaker.h
++++ b/audio-speaker/mocha_speaker.h
+@@ -85,6 +85,8 @@
+     /* RUN only, 100 ns since the request began: engine started (or resumed),
+      * progress measured, amplifiers unmuted, snapshot taken. */
+     ULONG phase[4];
++    /* Last buffer handed out: bytes asked for, notifications per buffer, bytes given. */
++    ULONG ring[3];
+ } MOCHA_DIAG;
+ extern MOCHA_DIAG MochaDiag;
+ VOID MochaDiagBegin(VOID);
+--- a/audio-speaker/ring.h
++++ b/audio-speaker/ring.h
+@@ -4,6 +4,7 @@
+ #define MOCHA_RING_MAX (1024u * 1024u)
+ #define MOCHA_BURST_BYTES 16u
+ #define MOCHA_PERIOD_MIN 192u
++#define MOCHA_FIFO_BYTES 256u /* APBIF TX FIFO, 64 words */
+ static __inline int MochaRingSize(unsigned request, unsigned periods, unsigned *bytes,
+                                   unsigned *period, unsigned *stride)
+ {
+@@ -27,6 +28,7 @@
+     unsigned residue = count & 0xfffc, consumed, queued = fifoWords * 4;
+     if (residue >= period) residue = period - 4;
+     consumed = base + period - residue - 4;
++    if (queued > MOCHA_FIFO_BYTES) queued = MOCHA_FIFO_BYTES; /* keeps *play within the reported FifoSize */
+     if (!wrapped && queued > consumed) queued = consumed;
+     *play = (consumed + bytes - queued % bytes) % bytes;
+     *write = (consumed + MOCHA_BURST_BYTES) % bytes;
+--- a/audio-windows/board.h
++++ b/audio-windows/board.h
+@@ -34,6 +34,10 @@
+ NTSTATUS MochaBoardPosition(PVOID board, PULONG playByteOffset,
+                             PULONG writeByteOffset);
+ 
++/* How far the hardware may have read past the play cursor: one TX FIFO (64 words)
++ * and one DMA burst. Reported to Windows as the FIFO size. */
++#define MOCHA_PREFETCH_BYTES (64u * 4u + 16u)
++
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/audio-windows/stream.cpp
++++ b/audio-windows/stream.cpp
+@@ -72,9 +72,13 @@
+     }
+     STDMETHODIMP_(void) FreeBufferWithNotification(PMDL mdl, ULONG bytes) override { FreeAudioBuffer(mdl, bytes); }
+     STDMETHODIMP_(void) GetHWLatency(KSRTAUDIO_HWLATENCY* latency) override {
+-        // This ABI exposes hardware and safe-write offsets through GetPosition.
++        // The play offset is what has left the TX FIFO, so the DMA has already read
++        // up to one FIFO plus one burst past it. The 15035 audio engine adds FifoSize
++        // to the play offset to choose the half of the buffer to write; with zero it
++        // picks the half being played whenever it wakes within about 1 ms.
+         // No independently measured codec/transport delay is supplied.
+         RtlZeroMemory(latency, sizeof(*latency));
++        latency->FifoSize = MOCHA_PREFETCH_BYTES;
+     }
+     STDMETHODIMP_(NTSTATUS) GetPositionRegister(KSRTAUDIO_HWREGISTER*) override { return STATUS_NOT_SUPPORTED; }
+     STDMETHODIMP_(NTSTATUS) GetClockRegister(KSRTAUDIO_HWREGISTER*) override { return STATUS_NOT_SUPPORTED; }

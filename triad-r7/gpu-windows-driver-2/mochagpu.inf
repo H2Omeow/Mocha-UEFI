@@ -1,0 +1,60 @@
+; Graphics of the Mi Pad 1 (Tegra K1, GK20A) for Windows 10 ARM32, build 15035: compute and drawing for programs,
+; and copies of their pictures into windows. The screen stays with the display driver that is there.
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=Display
+ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=12/27/2026,0.2.0.0
+CatalogFile=mochagpu.cat
+
+[Manufacturer]
+%Provider%=Models,NTarm.10.0
+
+[Models.NTarm.10.0]
+%Device%=Gpu,ACPI\MOCH0016
+
+[DestinationDirs]
+DefaultDestDir=12
+
+[SourceDisksNames]
+1=%Disk%,,,
+
+; NETB_img.bin is NVIDIA's firmware for the graphics unit, taken unchanged from this tablet's own Android (vendor image).
+; Without it the driver starts all the same, but without the graphics unit.
+[SourceDisksFiles]
+mochagpu.sys=1
+NETB_img.bin=1
+
+[Gpu.NT]
+CopyFiles=Files
+AddReg=Settings
+
+[Files]
+mochagpu.sys
+NETB_img.bin
+
+; 15035 gives an adapter up that names no user-mode driver. The file is ../gpu-direct3d and is not installed from here: without
+; it, programs that ask this adapter for Direct3D are told "not supported" and take the software renderer.
+; The second value: this firmware's ACPI device is not the one that made the picture at the start. Without it the
+; graphics kernel refuses the device (C01E0004). The name is spelled as the graphics kernel spells it.
+[Settings]
+HKR,,UserModeDriverName,0x00010000,"mochaum.dll","mochaum.dll","mochaum.dll"
+HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",DisableAutoAcpiPostDeivce,0x00010001,1
+
+[Gpu.NT.Services]
+AddService=mochagpu,0x00000002,Service
+
+[Service]
+DisplayName=%Device%
+ServiceType=1
+StartType=3
+ErrorControl=0
+LoadOrderGroup=Video
+ServiceBinary=%12%\mochagpu.sys
+
+[Strings]
+Provider="Mocha board project"
+Device="Mocha Tegra K1 graphics (GK20A)"
+Disk="Mocha graphics driver"

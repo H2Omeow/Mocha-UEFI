@@ -1,0 +1,1786 @@
+--- a/src/gallium/auxiliary/nir/tgsi_to_nir.c
++++ b/src/gallium/auxiliary/nir/tgsi_to_nir.c
+@@ -58,8 +58,28 @@
+    int offset;
+ };
+ 
++/* A loop or a switch that is being translated.  A switch is a loop that is left at its end. */
++struct ttn_flow {
++   bool is_switch;
++   bool if_open;        /* the body of a case is the then-part of an if */
++   bool default_last;   /* no case follows the default: once through is enough */
++   bool cont_used;
++   nir_def *selector;
++   nir_def *fall;       /* a case was entered and has not been left */
++   nir_def *second;     /* no case matched: now the default */
++   nir_def *cont;       /* a continue for the loop around */
++};
++
++#define TTN_MAX_FLOW 72
++
+ struct ttn_compile {
+    union tgsi_full_token *token;
++   const void *tokens;
++   struct ttn_flow flow[TTN_MAX_FLOW];
++   unsigned flow_depth;
++   unsigned next_switch;
++   unsigned skip;       /* blocks opened in code that is never reached */
++   bool in_sub;
+    nir_builder build;
+    struct tgsi_shader_info *scan;
+ 
+@@ -69,6 +89,7 @@
+ 
+    unsigned num_samp_types;
+    nir_alu_type *samp_types;
++   uint8_t *samp_targets;
+ 
+    nir_def *addr_reg;
+ 
+@@ -101,6 +122,8 @@
+ 
+ #define ttn_swizzle(b, src, x, y, z, w) \
+    nir_swizzle(b, src, SWIZ(x, y, z, w), 4)
++#define ttn_swizzle_raw(b, src, x, y, z, w) \
++   nir_swizzle(b, src, (unsigned[4]){ x, y, z, w }, 4)
+ #define ttn_channel(b, src, swiz) \
+    nir_channel(b, src, TGSI_SWIZZLE_##swiz)
+ 
+@@ -264,6 +287,7 @@
+ 
+       for (i = 0; i < array_size; i++) {
+          c->samp_types[decl->Range.First + i] = type;
++         c->samp_targets[decl->Range.First + i] = sview->Resource;
+       }
+    } else {
+       bool is_array = (array_size > 1);
+@@ -334,6 +358,13 @@
+                      tgsi_varying_semantic_to_slot(decl->Semantic.Name,
+                                                    decl->Semantic.Index);
+                }
++            } else if (c->scan->processor == PIPE_SHADER_GEOMETRY) {
++               var->data.location =
++                  tgsi_varying_semantic_to_slot(decl->Semantic.Name,
++                                                decl->Semantic.Index);
++               var->type = glsl_array_type(glsl_vec4_type(),
++                                           b->shader->info.gs.vertices_in, 0);
++               is_array = false;
+             } else {
+                assert(!decl->Declaration.Semantic);
+                var->data.location = VERT_ATTRIB_GENERIC0 + idx;
+@@ -344,7 +375,7 @@
+ 
+             c->inputs[idx] = var;
+ 
+-            for (int i = 0; i < array_size; i++)
++            for (int i = 0; i < (is_array ? array_size : 1); i++)
+                b->shader->info.inputs_read |= 1ull << (var->data.location + i);
+ 
+             break;
+@@ -411,7 +442,8 @@
+                if (var->data.location == VARYING_SLOT_FOGC ||
+                    var->data.location == VARYING_SLOT_PSIZ) {
+                   var->type = glsl_float_type();
+-               } else if (var->data.location == VARYING_SLOT_LAYER) {
++               } else if (var->data.location == VARYING_SLOT_LAYER ||
++                          var->data.location == VARYING_SLOT_VIEWPORT) {
+                   var->type = glsl_int_type();
+                } else if (b->shader->options->compact_arrays &&
+                           var->data.location == VARYING_SLOT_CLIP_DIST0) {
+@@ -574,8 +606,12 @@
+       break;
+ 
+    case TGSI_FILE_IMMEDIATE:
+-      src = nir_src_for_ssa(c->imm_defs[index]);
+-      assert(!indirect);
++      if (indirect)
++         src = nir_src_for_ssa(nir_select_from_ssa_def_array(b, c->imm_defs + index,
++                                                             c->next_imm - index,
++                                                             ttn_src_for_indirect(c, indirect)));
++      else
++         src = nir_src_for_ssa(c->imm_defs[index]);
+       assert(!dim);
+       break;
+ 
+@@ -587,7 +623,8 @@
+ 
+       switch (c->scan->system_value_semantic_name[index]) {
+       case TGSI_SEMANTIC_VERTEXID_NOBASE:
+-         load = nir_load_vertex_id_zero_base(b);
++         /* nvc0_screen.c and nvc0_vbo.c have the chip count without the base */
++         load = nir_load_vertex_id(b);
+          break;
+       case TGSI_SEMANTIC_VERTEXID:
+          load = nir_load_vertex_id(b);
+@@ -628,6 +665,12 @@
+       case TGSI_SEMANTIC_TESS_DEFAULT_OUTER_LEVEL:
+          load = nir_load_tess_level_outer_default(b);
+          break;
++      case TGSI_SEMANTIC_PRIMID:
++         load = nir_load_primitive_id(b);
++         break;
++      case TGSI_SEMANTIC_INVOCATIONID:
++         load = nir_load_invocation_id(b);
++         break;
+       case TGSI_SEMANTIC_SAMPLEID:
+          load = nir_load_sample_id(b);
+          b->shader->info.fs.uses_sample_shading = true;
+@@ -648,7 +691,7 @@
+    case TGSI_FILE_INPUT:
+       if (c->scan->processor == PIPE_SHADER_FRAGMENT &&
+           c->scan->input_semantic_name[index] == TGSI_SEMANTIC_FACE) {
+-         assert(!c->cap_face_is_sysval && c->input_var_face);
++         assert(c->input_var_face);
+          return nir_src_for_ssa(ttn_emulate_tgsi_front_face(c));
+       } else if (c->scan->processor == PIPE_SHADER_FRAGMENT &&
+           c->scan->input_semantic_name[index] == TGSI_SEMANTIC_POSITION) {
+@@ -659,11 +702,33 @@
+          assert(!c->cap_point_is_sysval && c->input_var_point);
+          return nir_src_for_ssa(nir_load_var(&c->build, c->input_var_point));
+       } else {
+-         /* Indirection on input arrays isn't supported by TTN. */
+-         assert(!dim);
+-         nir_deref_instr *deref = nir_build_deref_var(&c->build,
+-                                                      c->inputs[index]);
+-         return nir_src_for_ssa(nir_load_deref(&c->build, deref));
++         nir_def *vertex = NULL, *defs[PIPE_MAX_SHADER_INPUTS];
++         unsigned count = indirect ? MIN2(b->shader->num_inputs, PIPE_MAX_SHADER_INPUTS) - index : 1;
++
++         if (c->scan->processor == PIPE_SHADER_GEOMETRY) {
++            vertex = nir_imm_int(b, dim ? dim->Index : 0);
++            if (dimind)
++               vertex = nir_iadd(b, vertex, ttn_src_for_indirect(c, dimind));
++         } else
++            assert(!dim);
++
++         for (unsigned i = 0; i < count; i++) {
++            nir_variable *var = c->inputs[index + i];
++
++            if (!var) {
++               defs[i] = nir_imm_vec4(b, 0, 0, 0, 0);
++               continue;
++            }
++
++            nir_deref_instr *deref = nir_build_deref_var(b, var);
++
++            if (vertex)
++               deref = nir_build_deref_array(b, deref, vertex);
++            defs[i] = nir_load_deref(b, deref);
++         }
++         return nir_src_for_ssa(count == 1 ? defs[0] :
++                                nir_select_from_ssa_def_array(b, defs, count,
++                                                              ttn_src_for_indirect(c, indirect)));
+       }
+       break;
+ 
+@@ -808,6 +873,7 @@
+    if (tgsi_src->File == TGSI_FILE_NULL) {
+       return nir_imm_float(b, 0.0);
+    } else if (tgsi_src->File == TGSI_FILE_SAMPLER ||
++              tgsi_src->File == TGSI_FILE_SAMPLER_VIEW ||
+               tgsi_src->File == TGSI_FILE_IMAGE ||
+               tgsi_src->File == TGSI_FILE_BUFFER) {
+       /* Only the index of the resource gets used in texturing, and it will
+@@ -1820,6 +1886,336 @@
+    [TGSI_OPCODE_I64ABS] = nir_op_iabs,
+ };
+ 
++/* What a view declared as TGSI_TEXTURE_x is for the sampling instructions.  A picture with
++ * several samples is one with a single sample here.
++ */
++static void
++ttn_view_info(struct ttn_compile *c, unsigned view, nir_tex_instr *instr)
++{
++   unsigned target = view < c->num_samp_types ? c->samp_targets[view] : TGSI_TEXTURE_2D;
++   bool shadow;
++
++   if (target == TGSI_TEXTURE_2D_MSAA || target == TGSI_TEXTURE_UNKNOWN)
++      target = TGSI_TEXTURE_2D;
++   else if (target == TGSI_TEXTURE_2D_ARRAY_MSAA)
++      target = TGSI_TEXTURE_2D_ARRAY;
++
++   get_texture_info(target, &instr->sampler_dim, &shadow, &instr->is_array);
++}
++
++static nir_def *
++ttn_view_swizzle(nir_builder *b, nir_def *def, const struct tgsi_src_register *view)
++{
++   return ttn_swizzle_raw(b, def, view->SwizzleX, view->SwizzleY, view->SwizzleZ, view->SwizzleW);
++}
++
++/* The instructions of Direct3D 10, where the picture and the sampler have numbers of their own. */
++static nir_def *
++ttn_sample(struct ttn_compile *c, nir_def **src)
++{
++   nir_builder *b = &c->build;
++   struct tgsi_full_instruction *tgsi_inst = &c->token->FullInstruction;
++   unsigned tgsi_op = tgsi_inst->Instruction.Opcode;
++   unsigned view = tgsi_inst->Src[1].Register.Index;
++   unsigned samp = tgsi_op == TGSI_OPCODE_SAMPLE_I ? view : tgsi_inst->Src[2].Register.Index;
++   nir_tex_instr shape = { 0 }, *instr;
++   nir_tex_src srcs[8];
++   unsigned n = 0, comps, i;
++   nir_texop op = nir_texop_tex;
++
++   ttn_view_info(c, view, &shape);
++   comps = glsl_get_sampler_dim_coordinate_components(shape.sampler_dim);
++
++   srcs[n++] = nir_tex_src_for_ssa(nir_tex_src_coord,
++                                   nir_trim_vector(b, src[0], comps + shape.is_array));
++
++   switch (tgsi_op) {
++   case TGSI_OPCODE_SAMPLE:
++      break;
++   case TGSI_OPCODE_SAMPLE_B:
++      op = nir_texop_txb;
++      srcs[n++] = nir_tex_src_for_ssa(nir_tex_src_bias, ttn_channel(b, src[3], X));
++      break;
++   case TGSI_OPCODE_SAMPLE_L:
++      op = nir_texop_txl;
++      srcs[n++] = nir_tex_src_for_ssa(nir_tex_src_lod, ttn_channel(b, src[3], X));
++      break;
++   case TGSI_OPCODE_SAMPLE_C_LZ:
++      op = nir_texop_txl;
++      srcs[n++] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_float(b, 0));
++      FALLTHROUGH;
++   case TGSI_OPCODE_SAMPLE_C:
++      shape.is_shadow = true;
++      srcs[n++] = nir_tex_src_for_ssa(nir_tex_src_comparator, ttn_channel(b, src[3], X));
++      break;
++   case TGSI_OPCODE_SAMPLE_D:
++      op = nir_texop_txd;
++      srcs[n++] = nir_tex_src_for_ssa(nir_tex_src_ddx, nir_trim_vector(b, src[3], comps));
++      srcs[n++] = nir_tex_src_for_ssa(nir_tex_src_ddy, nir_trim_vector(b, src[4], comps));
++      break;
++   case TGSI_OPCODE_SAMPLE_I:
++      op = nir_texop_txf;
++      if (shape.sampler_dim != GLSL_SAMPLER_DIM_BUF) {
++         unsigned target = view < c->num_samp_types ? c->samp_targets[view] : 0;
++         bool ms = target == TGSI_TEXTURE_2D_MSAA || target == TGSI_TEXTURE_2D_ARRAY_MSAA;
++
++         srcs[n++] = nir_tex_src_for_ssa(nir_tex_src_lod,
++                                         ms ? nir_imm_int(b, 0) : ttn_channel(b, src[0], W));
++      }
++      break;
++   default:
++      unreachable("not a sampling instruction");
++   }
++
++   if (tgsi_inst->Texture.NumOffsets && shape.sampler_dim != GLSL_SAMPLER_DIM_CUBE &&
++       shape.sampler_dim != GLSL_SAMPLER_DIM_BUF) {
++      struct tgsi_texture_offset *off = &tgsi_inst->TexOffsets[0];
++      nir_def *def = ttn_src_for_file_and_index(c, off->File, off->Index,
++                                                NULL, NULL, NULL, false).ssa;
++
++      srcs[n++] = nir_tex_src_for_ssa(nir_tex_src_offset,
++                                      nir_trim_vector(b, ttn_swizzle_raw(b, def, off->SwizzleX, off->SwizzleY,
++                                                                         off->SwizzleZ, off->SwizzleZ), comps));
++   }
++
++   instr = nir_tex_instr_create(b->shader, n);
++   instr->op = op;
++   instr->sampler_dim = shape.sampler_dim;
++   instr->is_array = shape.is_array;
++   instr->is_shadow = shape.is_shadow;
++   instr->coord_components = comps + shape.is_array;
++   instr->texture_index = view;
++   instr->sampler_index = samp;
++   instr->dest_type = view < c->num_samp_types && c->samp_types[view] ? c->samp_types[view] : nir_type_float32;
++   for (i = 0; i < n; i++)
++      instr->src[i] = srcs[i];
++
++   c->num_samplers = MAX3(c->num_samplers, view + 1, samp + 1);
++   nir_def_init(&instr->instr, &instr->def, nir_tex_instr_dest_size(instr), 32);
++   nir_builder_instr_insert(b, &instr->instr);
++   return ttn_view_swizzle(b, nir_pad_vector_imm_int(b, &instr->def, 0, 4), &tgsi_inst->Src[1].Register);
++}
++
++static nir_def *
++ttn_sviewinfo(struct ttn_compile *c, nir_def **src)
++{
++   nir_builder *b = &c->build;
++   const struct tgsi_src_register *reg = &c->token->FullInstruction.Src[1].Register;
++   nir_tex_instr *txs = nir_tex_instr_create(b->shader, 1);
++   nir_tex_instr *levels = nir_tex_instr_create(b->shader, 0);
++
++   ttn_view_info(c, reg->Index, txs);
++   ttn_view_info(c, reg->Index, levels);
++   txs->op = nir_texop_txs;
++   levels->op = nir_texop_query_levels;
++   txs->dest_type = levels->dest_type = nir_type_uint32;
++   txs->texture_index = levels->texture_index = reg->Index;
++   txs->sampler_index = levels->sampler_index = reg->Index;
++   txs->src[0] = nir_tex_src_for_ssa(nir_tex_src_lod, ttn_channel(b, src[0], X));
++   c->num_samplers = MAX2(c->num_samplers, reg->Index + 1);
++
++   nir_def_init(&txs->instr, &txs->def, nir_tex_instr_dest_size(txs), 32);
++   nir_builder_instr_insert(b, &txs->instr);
++   nir_def_init(&levels->instr, &levels->def, 1, 32);
++   nir_builder_instr_insert(b, &levels->instr);
++
++   return ttn_view_swizzle(b, nir_vector_insert_imm(b, nir_pad_vector_imm_int(b, &txs->def, 0, 4),
++                                                    &levels->def, 3), reg);
++}
++
++static void ttn_add_output_stores(struct ttn_compile *c);
++
++static bool
++ttn_unreachable(nir_builder *b)
++{
++   return nir_block_ends_in_jump(nir_cursor_current_block(b->cursor));
++}
++
++/* Whether a case follows the default in switch number n (counted by their beginnings). */
++static bool
++ttn_default_last(const void *tokens, unsigned n)
++{
++   struct tgsi_parse_context parser;
++   unsigned seen = 0, depth = 0;
++   bool in = false, after = false, last = true;
++
++   if (tgsi_parse_init(&parser, tokens) != TGSI_PARSE_OK)
++      return false;
++   while (!tgsi_parse_end_of_tokens(&parser)) {
++      tgsi_parse_token(&parser);
++      if (parser.FullToken.Token.Type != TGSI_TOKEN_TYPE_INSTRUCTION)
++         continue;
++      switch (parser.FullToken.FullInstruction.Instruction.Opcode) {
++      case TGSI_OPCODE_SWITCH:
++         if (in)
++            depth++;
++         else if (seen++ == n)
++            in = true;
++         break;
++      case TGSI_OPCODE_DEFAULT:
++         if (in && !depth)
++            after = true;
++         break;
++      case TGSI_OPCODE_CASE:
++         if (in && !depth && after)
++            last = false;
++         break;
++      case TGSI_OPCODE_ENDSWITCH:
++         if (in && !depth--)
++            goto done;
++         break;
++      }
++   }
++done:
++   tgsi_parse_free(&parser);
++   return last;
++}
++
++static struct ttn_flow *
++ttn_push_flow(struct ttn_compile *c)
++{
++   struct ttn_flow *f = &c->flow[MIN2(c->flow_depth, TTN_MAX_FLOW - 1)];
++
++   c->flow_depth++;
++   memset(f, 0, sizeof(*f));
++   return f;
++}
++
++static struct ttn_flow *
++ttn_top_flow(struct ttn_compile *c)
++{
++   return c->flow_depth ? &c->flow[MIN2(c->flow_depth, TTN_MAX_FLOW) - 1] : NULL;
++}
++
++static void
++ttn_continue(struct ttn_compile *c)
++{
++   nir_builder *b = &c->build;
++   struct ttn_flow *f = ttn_top_flow(c);
++
++   if (f && f->is_switch) {
++      nir_store_reg(b, nir_imm_int(b, -1), f->cont);
++      f->cont_used = true;
++      nir_jump(b, nir_jump_break);
++   } else
++      nir_jump(b, nir_jump_continue);
++}
++
++static void
++ttn_switch(struct ttn_compile *c, nir_def *selector)
++{
++   nir_builder *b = &c->build;
++   struct ttn_flow *f = ttn_push_flow(c);
++
++   f->is_switch = true;
++   f->selector = nir_channel(b, selector, 0);
++   f->default_last = ttn_default_last(c->tokens, c->next_switch++);
++   f->fall = nir_decl_reg(b, 1, 32, 0);
++   f->cont = nir_decl_reg(b, 1, 32, 0);
++   f->second = nir_decl_reg(b, 1, 32, 0);
++   nir_store_reg(b, nir_imm_int(b, 0), f->fall);
++   nir_store_reg(b, nir_imm_int(b, 0), f->cont);
++   nir_store_reg(b, nir_imm_int(b, 0), f->second);
++   nir_push_loop(b);
++}
++
++/* The case before is over. Before anything of the next one is fetched: what is
++ * made inside of its if cannot be used behind it.
++ */
++static void
++ttn_end_case(struct ttn_compile *c)
++{
++   struct ttn_flow *f = ttn_top_flow(c);
++
++   if (f && f->is_switch && f->if_open) {
++      nir_pop_if(&c->build, NULL);
++      f->if_open = false;
++   }
++}
++
++/* value: that of a case; NULL: the default */
++static void
++ttn_case(struct ttn_compile *c, nir_def *value)
++{
++   nir_builder *b = &c->build;
++   struct ttn_flow *f = ttn_top_flow(c);
++   nir_def *enter;
++
++   if (!f || !f->is_switch)
++      return;
++   if (!value && f->default_last)
++      return;
++   enter = value ? nir_ieq(b, f->selector, nir_channel(b, value, 0)) :
++                   nir_ine_imm(b, nir_load_reg(b, f->second), 0);
++   nir_push_if(b, nir_ior(b, enter, nir_ine_imm(b, nir_load_reg(b, f->fall), 0)));
++   nir_store_reg(b, nir_imm_int(b, -1), f->fall);
++   f->if_open = true;
++}
++
++static void
++ttn_endswitch(struct ttn_compile *c)
++{
++   nir_builder *b = &c->build;
++   struct ttn_flow *f = ttn_top_flow(c);
++
++   if (!f || !f->is_switch)
++      return;
++   if (!ttn_unreachable(b)) {
++      if (!f->default_last) {
++         nir_push_if(b, nir_ine_imm(b, nir_ior(b, nir_load_reg(b, f->fall), nir_load_reg(b, f->second)), 0));
++         nir_jump(b, nir_jump_break);
++         nir_pop_if(b, NULL);
++         nir_store_reg(b, nir_imm_int(b, -1), f->second);
++      } else
++         nir_jump(b, nir_jump_break);
++   }
++   nir_pop_loop(b, NULL);
++   c->flow_depth--;
++   if (f->cont_used) {
++      nir_push_if(b, nir_ine_imm(b, nir_load_reg(b, f->cont), 0));
++      ttn_continue(c);
++      nir_pop_if(b, NULL);
++   }
++}
++
++/* Instructions behind a jump: nothing gets there, and NIR does not take them. */
++static bool
++ttn_skip(struct ttn_compile *c, unsigned tgsi_op)
++{
++   bool dead = c->skip || ttn_unreachable(&c->build);
++
++   if (tgsi_op == TGSI_OPCODE_BGNSUB)
++      c->in_sub = true;
++   if (c->in_sub)
++      return true;
++   if (!dead)
++      return false;
++   switch (tgsi_op) {
++   case TGSI_OPCODE_IF:
++   case TGSI_OPCODE_UIF:
++   case TGSI_OPCODE_BGNLOOP:
++      c->skip++;
++      return true;
++   case TGSI_OPCODE_SWITCH:
++      c->skip++;
++      c->next_switch++;
++      return true;
++   case TGSI_OPCODE_ENDIF:
++   case TGSI_OPCODE_ENDLOOP:
++   case TGSI_OPCODE_ENDSWITCH:
++      if (!c->skip)
++         return false;
++      c->skip--;
++      return true;
++   case TGSI_OPCODE_ELSE:
++   case TGSI_OPCODE_CASE:
++   case TGSI_OPCODE_DEFAULT:
++      return c->skip != 0;
++   default:
++      return true;
++   }
++}
++
+ static void
+ ttn_emit_instruction(struct ttn_compile *c)
+ {
+@@ -1829,9 +2225,13 @@
+    unsigned tgsi_op = tgsi_inst->Instruction.Opcode;
+    struct tgsi_full_dst_register *tgsi_dst = &tgsi_inst->Dst[0];
+ 
+-   if (tgsi_op == TGSI_OPCODE_END)
++   if (tgsi_op == TGSI_OPCODE_END || ttn_skip(c, tgsi_op))
+       return;
+ 
++   if (tgsi_op == TGSI_OPCODE_CASE || tgsi_op == TGSI_OPCODE_DEFAULT ||
++       tgsi_op == TGSI_OPCODE_ENDSWITCH)
++      ttn_end_case(c);
++
+    nir_def *src[TGSI_FULL_MAX_SRC_REGISTERS];
+    for (i = 0; i < tgsi_inst->Instruction.NumSrcRegs; i++) {
+       src[i] = ttn_get_src(c, &tgsi_inst->Src[i], i);
+@@ -1973,6 +2373,49 @@
+       dst = ttn_txq(c, src);
+       break;
+ 
++   case TGSI_OPCODE_SAMPLE:
++   case TGSI_OPCODE_SAMPLE_I:
++   case TGSI_OPCODE_SAMPLE_B:
++   case TGSI_OPCODE_SAMPLE_C:
++   case TGSI_OPCODE_SAMPLE_C_LZ:
++   case TGSI_OPCODE_SAMPLE_D:
++   case TGSI_OPCODE_SAMPLE_L:
++      dst = ttn_sample(c, src);
++      break;
++
++   case TGSI_OPCODE_SVIEWINFO:
++      dst = ttn_sviewinfo(c, src);
++      break;
++
++   case TGSI_OPCODE_EMIT:
++      ttn_add_output_stores(c);
++      nir_emit_vertex(b);
++      break;
++
++   case TGSI_OPCODE_ENDPRIM:
++      nir_end_primitive(b);
++      break;
++
++   case TGSI_OPCODE_RET:
++      nir_jump(b, nir_jump_return);
++      break;
++
++   case TGSI_OPCODE_SWITCH:
++      ttn_switch(c, src[0]);
++      break;
++
++   case TGSI_OPCODE_CASE:
++      ttn_case(c, src[0]);
++      break;
++
++   case TGSI_OPCODE_DEFAULT:
++      ttn_case(c, NULL);
++      break;
++
++   case TGSI_OPCODE_ENDSWITCH:
++      ttn_endswitch(c);
++      break;
++
+    case TGSI_OPCODE_LOAD:
+    case TGSI_OPCODE_STORE:
+       dst = ttn_mem(c, src);
+@@ -1998,6 +2441,7 @@
+       break;
+ 
+    case TGSI_OPCODE_BGNLOOP:
++      ttn_push_flow(c);
+       nir_push_loop(&c->build);
+       break;
+ 
+@@ -2006,11 +2450,13 @@
+       break;
+ 
+    case TGSI_OPCODE_CONT:
+-      nir_jump(b, nir_jump_continue);
++      ttn_continue(c);
+       break;
+ 
+    case TGSI_OPCODE_ENDLOOP:
+       nir_pop_loop(&c->build, NULL);
++      if (c->flow_depth)
++         c->flow_depth--;
+       break;
+ 
+    case TGSI_OPCODE_BARRIER:
+@@ -2037,9 +2483,9 @@
+       if (op_trans[tgsi_op] != 0 || tgsi_op == TGSI_OPCODE_MOV) {
+          dst = ttn_alu(b, op_trans[tgsi_op], dst_bitsize, src);
+       } else {
++         /* The picture may be wrong; the program goes on. */
+          fprintf(stderr, "unknown TGSI opcode: %s\n",
+                  tgsi_get_opcode_name(tgsi_op));
+-         abort();
+       }
+       break;
+    }
+@@ -2085,7 +2531,20 @@
+          reg = c->addr_reg;
+       }
+ 
+-      if (tgsi_dst->Register.Indirect) {
++      if (tgsi_dst->Register.Indirect && tgsi_dst->Register.File == TGSI_FILE_OUTPUT &&
++          !tgsi_dst->Indirect.ArrayID) {
++         /* Each output has a register of its own. */
++         nir_def *indirect = ttn_src_for_indirect(c, &tgsi_dst->Indirect);
++
++         for (i = index; i < b->shader->num_outputs; i++) {
++            nir_def *one = c->output_regs[i].reg;
++
++            if (one)
++               nir_build_store_reg(b, nir_bcsel(b, nir_ieq_imm(b, indirect, i - index), dst,
++                                                nir_load_reg(b, one)), one,
++                                   .write_mask = tgsi_dst->Register.WriteMask);
++         }
++      } else if (tgsi_dst->Register.Indirect) {
+          nir_def *indirect = ttn_src_for_indirect(c, &tgsi_dst->Indirect);
+          nir_store_reg_indirect(b, dst, reg, indirect, .base = base_offset,
+                                 .write_mask = tgsi_dst->Register.WriteMask);
+@@ -2108,12 +2567,17 @@
+ ttn_add_output_stores(struct ttn_compile *c)
+ {
+    nir_builder *b = &c->build;
++   unsigned num_dists = c->build.shader->info.clip_distance_array_size +
++                        c->build.shader->info.cull_distance_array_size;
+ 
+    for (int i = 0; i < c->build.shader->num_outputs; i++) {
+       nir_variable *var = c->outputs[i];
+       if (!var)
+          continue;
+ 
++      if (!c->output_regs[i].reg)
++         continue;
++
+       nir_def *store_value =
+          nir_build_load_reg(b, 4, 32, c->output_regs[i].reg,
+                             .base = c->output_regs[i].offset);
+@@ -2134,14 +2598,15 @@
+          /* FOGC, LAYER, and PSIZ are scalar values */
+          if (var->data.location == VARYING_SLOT_FOGC ||
+              var->data.location == VARYING_SLOT_LAYER ||
++             var->data.location == VARYING_SLOT_VIEWPORT ||
+              var->data.location == VARYING_SLOT_PSIZ) {
+             store_value = nir_channel(b, store_value, 0);
+          }
+          if (var->data.location == VARYING_SLOT_CLIP_DIST0)
+-            store_mask = BITFIELD_MASK(MIN2(c->build.shader->info.clip_distance_array_size, 4));
++            store_mask = BITFIELD_MASK(MIN2(num_dists, 4));
+          else if (var->data.location == VARYING_SLOT_CLIP_DIST1) {
+-            if (c->build.shader->info.clip_distance_array_size > 4)
+-               store_mask = BITFIELD_MASK(c->build.shader->info.clip_distance_array_size - 4);
++            if (num_dists > 4)
++               store_mask = BITFIELD_MASK(num_dists - 4);
+             else
+                store_mask = 0;
+          }
+@@ -2330,6 +2795,29 @@
+          if (s->info.stage == MESA_SHADER_COMPUTE)
+             s->info.cs.user_data_components_amd = value;
+          break;
++      case TGSI_PROPERTY_GS_INPUT_PRIM:
++         if (s->info.stage == MESA_SHADER_GEOMETRY) {
++            s->info.gs.input_primitive = value;
++            s->info.gs.vertices_in = mesa_vertices_per_prim(value);
++         }
++         break;
++      case TGSI_PROPERTY_GS_OUTPUT_PRIM:
++         if (s->info.stage == MESA_SHADER_GEOMETRY)
++            s->info.gs.output_primitive = value;
++         break;
++      case TGSI_PROPERTY_GS_MAX_OUTPUT_VERTICES:
++         if (s->info.stage == MESA_SHADER_GEOMETRY)
++            s->info.gs.vertices_out = value;
++         break;
++      case TGSI_PROPERTY_GS_INVOCATIONS:
++         if (s->info.stage == MESA_SHADER_GEOMETRY) {
++            s->info.gs.invocations = MAX2(value, 1);
++            s->info.gs.active_stream_mask = 1;
++         }
++         break;
++      case TGSI_PROPERTY_NUM_CULLDIST_ENABLED:
++         s->info.cull_distance_array_size = value;
++         break;
+       case TGSI_PROPERTY_NUM_CLIPDIST_ENABLED:
+          s->info.clip_distance_array_size = value;
+          break;
+@@ -2363,9 +2851,16 @@
+ 
+    c->num_samp_types = scan.file_max[TGSI_FILE_SAMPLER_VIEW] + 1;
+    c->samp_types = rzalloc_array(c, nir_alu_type, c->num_samp_types);
++   c->samp_targets = rzalloc_array(c, uint8_t, c->num_samp_types);
+ 
++   c->tokens = tgsi_tokens;
+    ttn_parse_tgsi(c, tgsi_tokens);
+-   ttn_add_output_stores(c);
++   if (scan.opcode_count[TGSI_OPCODE_RET]) {
++      nir_lower_returns_impl(c->build.impl);
++      c->build.cursor = nir_after_impl(c->build.impl);
++   }
++   if (s->info.stage != MESA_SHADER_GEOMETRY)
++      ttn_add_output_stores(c);
+ 
+    nir_validate_shader(c->build.shader, "TTN: after parsing TGSI and creating the NIR shader");
+ 
+--- a/src/gallium/drivers/nouveau/nouveau_fence.c
++++ b/src/gallium/drivers/nouveau/nouveau_fence.c
+@@ -30,6 +30,9 @@
+ #include <sched.h>
+ #endif
+ 
++/* winsys.c: the GPU is gone, nothing will be written any more */
++bool mocha_device_lost(struct nouveau_device *dev);
++
+ static bool
+ _nouveau_fence_wait(struct nouveau_fence *fence, struct util_debug_callback *debug);
+ 
+@@ -161,7 +164,7 @@
+    /* If running under drm-shim, let all fences be signalled so things run to
+     * completion (avoids a hang at the end of shader-db).
+     */
+-   if (unlikely(screen->disable_fences))
++   if (unlikely(screen->disable_fences || mocha_device_lost(screen->device)))
+       sequence = screen->fence.sequence;
+ 
+    if (fence_list->sequence_ack == sequence)
+--- a/src/gallium/drivers/nouveau/nouveau_mm.c
++++ b/src/gallium/drivers/nouveau/nouveau_mm.c
+@@ -194,8 +194,11 @@
+    if (!list_is_empty(&bucket->used)) {
+       slab = list_entry(bucket->used.next, struct mm_slab, head);
+    } else {
+-      if (list_is_empty(&bucket->free)) {
+-         mm_slab_new(cache, bucket, MAX2(mm_get_order(size), MM_MIN_ORDER));
++      if (list_is_empty(&bucket->free) &&
++          mm_slab_new(cache, bucket, MAX2(mm_get_order(size), MM_MIN_ORDER)) != PIPE_OK) {
++         simple_mtx_unlock(&bucket->lock);
++         FREE(alloc);
++         return NULL;
+       }
+       slab = list_entry(bucket->free.next, struct mm_slab, head);
+ 
+--- a/src/gallium/drivers/nouveau/nouveau_screen.c
++++ b/src/gallium/drivers/nouveau/nouveau_screen.c
+@@ -11,7 +11,6 @@
+ #include "util/u_string.h"
+ #include "util/hex.h"
+ 
+-#include "util/os_mman.h"
+ #include "util/os_time.h"
+ 
+ #include <stdio.h>
+@@ -122,9 +121,9 @@
+    }
+ 
+    if (whandle->type == WINSYS_HANDLE_TYPE_SHARED)
+-      ret = nouveau_bo_name_ref(dev, whandle->handle, &bo);
++      ret = nouveau_bo_name_ref(dev, (uintptr_t)whandle->handle, &bo);
+    else
+-      ret = nouveau_bo_prime_handle_ref(dev, whandle->handle, &bo);
++      ret = -EINVAL;
+ 
+    if (ret) {
+       debug_printf("%s: ref name 0x%08x failed with %d\n",
+@@ -145,64 +144,7 @@
+ {
+    whandle->stride = stride;
+ 
+-   if (whandle->type == WINSYS_HANDLE_TYPE_SHARED) {
+-      return nouveau_bo_name_get(bo, &whandle->handle) == 0;
+-   } else if (whandle->type == WINSYS_HANDLE_TYPE_KMS) {
+-      int fd;
+-      int ret;
+-
+-      /* The handle is exported in this case, but the global list of
+-       * handles is in libdrm and there is no libdrm API to add
+-       * handles to the list without additional side effects. The
+-       * closest API available also gets a fd for the handle, which
+-       * is not necessary in this case. Call it and close the fd.
+-       */
+-      ret = nouveau_bo_set_prime(bo, &fd);
+-      if (ret != 0)
+-        return false;
+-
+-      close(fd);
+-
+-      whandle->handle = bo->handle;
+-      return true;
+-   } else if (whandle->type == WINSYS_HANDLE_TYPE_FD) {
+-      return nouveau_bo_set_prime(bo, (int *)&whandle->handle) == 0;
+-   } else {
+-      return false;
+-   }
+-}
+-
+-static void
+-nouveau_disk_cache_create(struct nouveau_screen *screen)
+-{
+-   struct mesa_sha1 ctx;
+-   unsigned char sha1[20];
+-   char cache_id[20 * 2 + 1];
+-   uint64_t driver_flags = 0;
+-
+-   _mesa_sha1_init(&ctx);
+-   if (!disk_cache_get_function_identifier(nouveau_disk_cache_create,
+-                                           &ctx))
+-      return;
+-
+-   _mesa_sha1_final(&ctx, sha1);
+-   mesa_bytes_to_hex(cache_id, sha1, 20);
+-
+-   driver_flags |= NOUVEAU_SHADER_CACHE_FLAGS_IR_NIR;
+-
+-   screen->disk_shader_cache =
+-      disk_cache_create(nouveau_screen_get_name(&screen->base),
+-                        cache_id, driver_flags);
+-}
+-
+-static void*
+-reserve_vma(uintptr_t start, uint64_t reserved_size)
+-{
+-   void *reserved = os_mmap((void*)start, reserved_size, PROT_NONE,
+-                            MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+-   if (reserved == MAP_FAILED)
+-      return NULL;
+-   return reserved;
++   return false;
+ }
+ 
+ static void
+@@ -268,7 +210,7 @@
+ {
+    const struct nouveau_screen *screen = nouveau_screen(pscreen);
+ 
+-   return screen->drm->fd;
++   return -1;
+ }
+ 
+ static void
+@@ -330,46 +272,7 @@
+       size = sizeof(nve0_data);
+    }
+ 
+-   bool enable_svm = debug_get_bool_option("NOUVEAU_SVM", false);
+    screen->has_svm = false;
+-   /* we only care about HMM with OpenCL enabled */
+-   if (dev->chipset > 0x130 && enable_svm) {
+-      /* Before being able to enable SVM we need to carve out some memory for
+-       * driver bo allocations. Let's just base the size on the available VRAM.
+-       *
+-       * 40 bit is the biggest we care about and for 32 bit systems we don't
+-       * want to allocate all of the available memory either.
+-       *
+-       * Also we align the size we want to reserve to the next POT to make use
+-       * of hugepages.
+-       */
+-      const int vram_shift = util_logbase2_ceil64(dev->vram_size);
+-      const int limit_bit =
+-         MIN2(sizeof(void*) * 8 - 1, NV_GENERIC_VM_LIMIT_SHIFT);
+-      screen->svm_cutout_size =
+-         BITFIELD64_BIT(MIN2(sizeof(void*) == 4 ? 26 : NV_GENERIC_VM_LIMIT_SHIFT, vram_shift));
+-
+-      size_t start = screen->svm_cutout_size;
+-      do {
+-         screen->svm_cutout = reserve_vma(start, screen->svm_cutout_size);
+-         if (!screen->svm_cutout) {
+-            start += screen->svm_cutout_size;
+-            continue;
+-         }
+-
+-         struct drm_nouveau_svm_init svm_args = {
+-            .unmanaged_addr = (uintptr_t)screen->svm_cutout,
+-            .unmanaged_size = screen->svm_cutout_size,
+-         };
+-
+-         ret = drmCommandWrite(screen->drm->fd, DRM_NOUVEAU_SVM_INIT,
+-                               &svm_args, sizeof(svm_args));
+-         screen->has_svm = !ret;
+-         if (!screen->has_svm)
+-            os_munmap(screen->svm_cutout, screen->svm_cutout_size);
+-         break;
+-      } while ((start + screen->svm_cutout_size) < BITFIELD64_MASK(limit_bit));
+-   }
+ 
+    switch (dev->chipset) {
+    case 0x0ea: /* TK1, GK20A */
+@@ -429,8 +332,6 @@
+    pscreen->get_driver_uuid = nouveau_driver_uuid;
+    pscreen->get_device_uuid = nouveau_device_uuid;
+ 
+-   nouveau_disk_cache_create(screen);
+-
+    screen->transfer_pushbuf_threshold = 192;
+    screen->lowmem_bindings = PIPE_BIND_GLOBAL; /* gallium limit */
+    screen->vidmem_bindings =
+@@ -458,19 +359,13 @@
+    return 0;
+ 
+ err:
+-   if (screen->svm_cutout)
+-      os_munmap(screen->svm_cutout, screen->svm_cutout_size);
+    return ret;
+ }
+ 
+ void
+ nouveau_screen_fini(struct nouveau_screen *screen)
+ {
+-   int fd = screen->drm->fd;
+-
+    glsl_type_singleton_decref();
+-   if (screen->has_svm)
+-      os_munmap(screen->svm_cutout, screen->svm_cutout_size);
+ 
+    nouveau_mm_destroy(screen->mm_GART);
+    nouveau_mm_destroy(screen->mm_VRAM);
+@@ -482,7 +377,6 @@
+ 
+    nouveau_device_del(&screen->device);
+    nouveau_drm_del(&screen->drm);
+-   close(fd);
+ 
+    disk_cache_destroy(screen->disk_shader_cache);
+    nouveau_fence_list_destroy(&screen->fence);
+--- a/src/gallium/drivers/nouveau/nv50/nv50_miptree.c
++++ b/src/gallium/drivers/nouveau/nv50/nv50_miptree.c
+@@ -439,7 +439,7 @@
+ 
+ 
+ /* Offset of zslice @z from start of level @l. */
+-inline unsigned
++unsigned
+ nv50_mt_zslice_offset(const struct nv50_miptree *mt, unsigned l, unsigned z)
+ {
+    const struct pipe_resource *pt = &mt->base.base;
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_context.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_context.c
+@@ -476,8 +476,6 @@
+ 
+    nvc0->base.invalidate_resource_storage = nvc0_invalidate_resource_storage;
+ 
+-   pipe->create_video_codec = nvc0_create_decoder;
+-   pipe->create_video_buffer = nvc0_video_buffer_create;
+ 
+    /* shader builtin library is per-screen, but we need a context for m2mf */
+    nvc0_program_library_upload(nvc0);
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_miptree.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_miptree.c
+@@ -554,7 +554,7 @@
+ }
+ 
+ /* Offset of zslice @z from start of level @l. */
+-inline unsigned
++unsigned
+ nvc0_mt_zslice_offset(const struct nv50_miptree *mt, unsigned l, unsigned z)
+ {
+    const struct pipe_resource *pt = &mt->base.base;
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_program.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_program.c
+@@ -91,6 +91,25 @@
+    }
+ }
+ 
++/* These are one number each. The places behind it belong to the next ones: a
++ * header that asks for the four parts of a vector there asks for the layer, the
++ * viewport and the size of the point as well.
++ */
++static void
++nvc0_sp_single_values(struct nv50_ir_varying *v)
++{
++   switch (v->sn) {
++   case TGSI_SEMANTIC_PRIMID:
++   case TGSI_SEMANTIC_LAYER:
++   case TGSI_SEMANTIC_VIEWPORT_INDEX:
++   case TGSI_SEMANTIC_PSIZE:
++      v->mask &= 0x1;
++      break;
++   default:
++      break;
++   }
++}
++
+ static int
+ nvc0_vp_assign_input_slots(struct nv50_ir_prog_info_out *info)
+ {
+@@ -123,6 +142,7 @@
+ 
+    for (i = 0; i < info->numInputs; ++i) {
+       offset = nvc0_shader_input_address(info->in[i].sn, info->in[i].si);
++      nvc0_sp_single_values(&info->in[i]);
+ 
+       for (c = 0; c < 4; ++c)
+          info->in[i].slot[c] = (offset + c * 0x4) / 4;
+@@ -172,6 +192,7 @@
+ 
+    for (i = 0; i < info->numOutputs; ++i) {
+       offset = nvc0_shader_output_address(info->out[i].sn, info->out[i].si);
++      nvc0_sp_single_values(&info->out[i]);
+ 
+       for (c = 0; c < 4; ++c)
+          info->out[i].slot[c] = (offset + c * 0x4) / 4;
+@@ -682,7 +703,11 @@
+    prog->num_barriers = info_out.numBarriers;
+ 
+    prog->vp.need_vertex_id = info_out.io.vertexId < PIPE_MAX_SHADER_INPUTS;
+-   prog->vp.need_draw_parameters = info_out.prop.vp.usesDrawParameters;
++   /* prop is a union. For another kind of program this byte is no bool: the
++    * compiler may take it for 0 or 1 from here on, and did so with outputPrim.
++    */
++   prog->vp.need_draw_parameters = prog->type == PIPE_SHADER_VERTEX &&
++                                   info_out.prop.vp.usesDrawParameters;
+ 
+    if (info_out.io.edgeFlagOut < PIPE_MAX_ATTRIBS)
+       info_out.out[info_out.io.edgeFlagOut].mask = 0; /* for headergen */
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_screen.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_screen.c
+@@ -724,7 +724,7 @@
+    PUSH_DATA (push, 0xe);
+ 
+    BEGIN_NVC0(push, NVC0_3D(VERTEX_ID_GEN_MODE), 1);
+-   PUSH_DATA (push, NVC0_3D_VERTEX_ID_GEN_MODE_DRAW_ARRAYS_ADD_START);
++   PUSH_DATA (push, 0); /* D3D10 counts from 0, wherever the draw starts */
+    BEGIN_NVC0(push, SUBC_3D(0x030c), 1);
+    PUSH_DATA (push, 0);
+    BEGIN_NVC0(push, SUBC_3D(0x0300), 1);
+@@ -1033,9 +1033,6 @@
+ 
+    nvc0_screen_init_resource_functions(pscreen);
+ 
+-   screen->base.base.get_video_param = nouveau_vp3_screen_get_video_param;
+-   screen->base.base.is_video_format_supported = nouveau_vp3_screen_video_supported;
+-
+    flags = NOUVEAU_BO_GART | NOUVEAU_BO_MAP;
+    if (screen->base.drm->version >= 0x01000202)
+       flags |= NOUVEAU_BO_COHERENT;
+@@ -1048,7 +1045,8 @@
+    screen->base.fence.emit = nvc0_screen_fence_emit;
+    screen->base.fence.update = nvc0_screen_fence_update;
+ 
+-   if (dev->chipset < 0x140) {
++   /* The software object is a function of the Linux kernel driver. */
++   if (dev->chipset < 0x140 && dev->info.type != NV_DEVICE_TYPE_SOC) {
+       ret = nouveau_object_new(chan, (dev->chipset < 0xe0) ? 0x1f906e : 0x906e,
+                                NVIF_CLASS_SW_GF100, NULL, 0, &screen->nvsw);
+       if (ret)
+@@ -1239,7 +1237,7 @@
+    PUSH_DATAh(push, screen->uniform_bo->offset + NVC0_CB_AUX_RUNOUT_INFO);
+    PUSH_DATA (push, screen->uniform_bo->offset + NVC0_CB_AUX_RUNOUT_INFO);
+ 
+-   if (screen->base.drm->version >= 0x01000101) {
++   if (screen->base.drm->version >= 0x01000101 || dev->info.type == NV_DEVICE_TYPE_SOC) {
+       ret = nouveau_getparam(dev, NOUVEAU_GETPARAM_GRAPH_UNITS, &value);
+       if (ret)
+          FAIL_SCREEN_INIT("NOUVEAU_GETPARAM_GRAPH_UNITS failed: %d\n", ret);
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_surface.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_surface.c
+@@ -788,7 +788,7 @@
+    }
+ 
+ out:
+-   PUSH_KICK(push);
++   /* no kick here: there is one context for each screen, so nobody waits for this */
+    simple_mtx_unlock(&nvc0->screen->state_lock);
+ }
+ 
+@@ -801,7 +801,7 @@
+    simple_mtx_lock(&nvc0->screen->state_lock);
+    nvc0_state_validate_3d(nvc0, NVC0_NEW_3D_FRAMEBUFFER);
+    IMMED_NVC0(push, SUBC_3D(0x11fc), 1);
+-   PUSH_KICK(push);
++   /* no kick here: there is one context for each screen, so nobody waits for this */
+    simple_mtx_unlock(&nvc0->screen->state_lock);
+ }
+ 
+@@ -1726,7 +1726,7 @@
+ 
+    if (nvc0->screen->num_occlusion_queries_active)
+       IMMED_NVC0(push, NVC0_3D(SAMPLECNT_ENABLE), 1);
+-   PUSH_KICK(push);
++   /* no kick here: there is one context for each screen, so nobody waits for this */
+    simple_mtx_unlock(&nvc0->screen->state_lock);
+ 
+    NOUVEAU_DRV_STAT(&nvc0->screen->base, tex_blit_count, 1);
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_vbo.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_vbo.c
+@@ -350,6 +350,10 @@
+          /* address/value set in nvc0_update_user_vbufs */
+          continue;
+       }
++      if (unlikely(!vb->buffer.resource)) {
++         IMMED_NVC0(push, NVC0_3D(VERTEX_ARRAY_FETCH(i)), 0);
++         continue;
++      }
+       res = nv04_resource(vb->buffer.resource);
+       offset = ve->pipe.src_offset + vb->buffer_offset;
+       limit = vb->buffer.resource->width0 - 1;
+@@ -714,8 +718,6 @@
+       PUSH_SPACE(push, 4);
+       BEGIN_NVC0(push, NVC0_3D(VB_ELEMENT_BASE), 1);
+       PUSH_DATA (push, index_bias);
+-      BEGIN_NVC0(push, NVC0_3D(VERTEX_ID_BASE), 1);
+-      PUSH_DATA (push, index_bias);
+       nvc0->state.index_bias = index_bias;
+    }
+ 
+@@ -1166,7 +1168,7 @@
+          drawid++;
+    }
+ 
+-   PUSH_KICK(push);
++   /* no kick here: there is one context for each screen, so nobody waits for this */
+    simple_mtx_unlock(&nvc0->screen->state_lock);
+ 
+    nvc0->base.kick_notify = nvc0_default_kick_notify;
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_vbo_translate.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_vbo_translate.c
+@@ -724,7 +724,8 @@
+    unsigned i;
+    unsigned a = nvc0->vertex->num_elements;
+ 
+-   if (!index_size || draw->index_bias)
++   /* as D3D10 counts: the index itself, or from 0 */
++   if (!index_size)
+       index_size = 4;
+    data = (uint32_t *)nouveau_scratch_get(&nvc0->base,
+                                           draw->count * index_size, &va, &bo);
+@@ -734,24 +735,11 @@
+    PUSH_VAL(push);
+ 
+    if (info->index_size) {
+-      if (!draw->index_bias) {
+-         memcpy(data, ctx->idxbuf, draw->count * index_size);
+-      } else {
+-         switch (info->index_size) {
+-         case 1:
+-            copy_indices_u8(data, ctx->idxbuf, draw->index_bias, draw->count);
+-            break;
+-         case 2:
+-            copy_indices_u16(data, ctx->idxbuf, draw->index_bias, draw->count);
+-            break;
+-         default:
+-            copy_indices_u32(data, ctx->idxbuf, draw->index_bias, draw->count);
+-            break;
+-         }
+-      }
++      memcpy(data, (const uint8_t *)ctx->idxbuf + draw->start * index_size,
++             draw->count * index_size);
+    } else {
+       for (i = 0; i < draw->count; ++i)
+-         data[i] = i + (draw->start + draw->index_bias);
++         data[i] = i;
+    }
+ 
+    format = (1 << NVC0_3D_VERTEX_ATTRIB_FORMAT_BUFFER__SHIFT) |
+--- a/src/gallium/frontends/d3d10umd/Debug.h
++++ b/src/gallium/frontends/d3d10umd/Debug.h
+@@ -54,11 +54,14 @@
+ #endif
+ 
+ 
+-#if 0 && !defined(NDEBUG)
+-#define LOG_ENTRYPOINT() DebugPrintf("%s\n", __func__)
+-#else
+-#define LOG_ENTRYPOINT() (void)0
+-#endif
++#include "mocha_trace.h"
++/* the first calls of each, if there is a log: what Direct3D asked for last is what matters when something fails */
++#define LOG_ENTRYPOINT() \
++   do { \
++      static long calls; \
++      if (trace_on && calls < 40 && _InterlockedIncrement(&calls) <= 40) \
++         trace_line("%s", __func__); \
++   } while (0)
+ 
+ #define LOG_UNSUPPORTED_ENTRYPOINT() DebugPrintf("%s XXX\n", __func__)
+ 
+--- a/src/gallium/frontends/d3d10umd/Device.cpp
++++ b/src/gallium/frontends/d3d10umd/Device.cpp
+@@ -45,6 +45,7 @@
+ #include "Debug.h"
+ 
+ #include "util/u_sampler.h"
++#include "mocha_trace.h"
+ 
+ 
+ static void APIENTRY DestroyDevice(D3D10DDI_HDEVICE hDevice);
+@@ -129,11 +130,29 @@
+    Device *pDevice = CastDevice(pCreateData->hDrvDevice);
+    memset(pDevice, 0, sizeof *pDevice);
+ 
+-   struct pipe_screen *screen = pAdapter->screen;
++   struct mocha_device kernel = {};
++   kernel.runtime = (HANDLE)pCreateData->hRTDevice.handle;
++   kernel.call = pCreateData->pKTCallbacks;
++   kernel.info = pAdapter->info;
++   struct pipe_screen *screen = mocha_screen_create(&kernel);
++   TRACE("CreateDevice interface %x flags %x: %s", pCreateData->Interface, pCreateData->Flags, screen ? "ready" : "failed");
++   if (!screen)
++      return E_FAIL;
+    struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
++   if (!pipe) {
++      screen->destroy(screen);
++      return E_OUTOFMEMORY;
++   }
++   pDevice->screen = screen;
+    pDevice->pipe = pipe;
+    pDevice->cso = cso_create_context(pipe, CSO_NO_VBUF);
+ 
++   /* what the shader reads where the program has set no vertex buffer */
++   static const unsigned char zeros[4096] = {0};
++   pDevice->no_vertices = pipe_buffer_create_with_data(pipe, PIPE_BIND_VERTEX_BUFFER, PIPE_USAGE_IMMUTABLE, sizeof zeros, zeros);
++   pDevice->velems_changed = true;
++   pDevice->vbuffers_changed = true;
++
+    pDevice->empty_vs = CreateEmptyShader(pDevice, PIPE_SHADER_VERTEX);
+    pDevice->empty_fs = CreateEmptyShader(pDevice, PIPE_SHADER_FRAGMENT);
+ 
+@@ -346,23 +365,24 @@
+    }
+ 
+    for (i = 0; i < PIPE_MAX_ATTRIBS; ++i) {
+-      if (!pDevice->vertex_buffers[i].is_user_buffer) {
+-         pipe_resource_reference(&pDevice->vertex_buffers[i].buffer.resource, NULL);
+-      }
++      pipe_resource_reference(&pDevice->vertex_buffers[i].buffer.resource, NULL);
+    }
++   pipe_resource_reference(&pDevice->no_vertices, NULL);
+ 
+    pipe_resource_reference(&pDevice->index_buffer, NULL);
+ 
+    static struct pipe_sampler_view * sampler_views[PIPE_MAX_SHADER_SAMPLER_VIEWS];
+    memset(sampler_views, 0, sizeof sampler_views);
+    pipe->set_sampler_views(pipe, PIPE_SHADER_FRAGMENT, 0,
+-                           PIPE_MAX_SHADER_SAMPLER_VIEWS, 0, false, sampler_views);
++                           PIPE_MAX_SAMPLERS, 0, false, sampler_views);
+    pipe->set_sampler_views(pipe, PIPE_SHADER_VERTEX, 0,
+-                           PIPE_MAX_SHADER_SAMPLER_VIEWS, 0, false, sampler_views);
++                           PIPE_MAX_SAMPLERS, 0, false, sampler_views);
+    pipe->set_sampler_views(pipe, PIPE_SHADER_GEOMETRY, 0,
+-                           PIPE_MAX_SHADER_SAMPLER_VIEWS, 0, false, sampler_views);
++                           PIPE_MAX_SAMPLERS, 0, false, sampler_views);
+ 
+    pipe->destroy(pipe);
++   pDevice->screen->destroy(pDevice->screen);
++   TRACE("DestroyDevice");
+ }
+ 
+ 
+@@ -431,6 +451,8 @@
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+ 
+    pipe->flush(pipe, NULL, 0);
++   if (mocha_screen_lost(pipe->screen))
++      SetError(hDevice, D3DDDIERR_DEVICEREMOVED);
+ }
+ 
+ 
+@@ -519,7 +541,7 @@
+    //LOG_ENTRYPOINT();
+ 
+    /* XXX: Disable MSAA */
+-   *pNumQualityLevels = 0;
++   *pNumQualityLevels = SampleCount == 1 && FormatTranslate(Format, false) != PIPE_FORMAT_NONE;
+ }
+ 
+ 
+--- a/src/gallium/frontends/d3d10umd/Draw.cpp
++++ b/src/gallium/frontends/d3d10umd/Draw.cpp
+@@ -64,9 +64,40 @@
+       for (unsigned i = 0; i < state->count; i++)
+          state->velems[i].src_stride = pDevice->vertex_strides[state->velems[i].vertex_buffer_index];
+       cso_set_vertex_elements(pDevice->cso, state);
++   } else {
++      /* a program may draw without a layout, from the vertex number alone */
++      struct cso_velems_state none;
++      memset(&none, 0, sizeof none);
++      cso_set_vertex_elements(pDevice->cso, &none);
+    }
+ 
+    pDevice->velems_changed = false;
++   pDevice->vbuffers_changed = true;
++}
++
++/* Only the buffers that the layout reads. A place without a buffer reads zeros. */
++static void
++update_vbuffers(Device *pDevice)
++{
++   struct pipe_vertex_buffer buffers[PIPE_MAX_ATTRIBS];
++   unsigned count = 0;
++
++   if (!pDevice->vbuffers_changed)
++      return;
++
++   memset(buffers, 0, sizeof buffers);
++   if (pDevice->element_layout) {
++      const struct cso_velems_state *state = &pDevice->element_layout->state;
++      for (unsigned i = 0; i < state->count; i++) {
++         unsigned b = state->velems[i].vertex_buffer_index;
++         buffers[b] = pDevice->vertex_buffers[b];
++         if (!buffers[b].buffer.resource)
++            buffers[b].buffer.resource = pDevice->no_vertices;
++         count = MAX2(count, b + 1);
++      }
++   }
++   cso_set_vertex_buffers(pDevice->cso, count, false, buffers);
++   pDevice->vbuffers_changed = false;
+ }
+ 
+ /*
+@@ -104,10 +135,7 @@
+    }
+    update_velems(pDevice);
+ 
+-   if (pDevice->vbuffers_changed) {
+-      cso_set_vertex_buffers(pDevice->cso, PIPE_MAX_ATTRIBS, false, pDevice->vertex_buffers);
+-      pDevice->vbuffers_changed = false;
+-   }
++   update_vbuffers(pDevice);
+ }
+ 
+ 
+--- a/src/gallium/frontends/d3d10umd/InputAssembly.cpp
++++ b/src/gallium/frontends/d3d10umd/InputAssembly.cpp
+@@ -121,8 +121,6 @@
+                    __in_ecount (NumBuffers) const UINT *pStrides,                // IN
+                    __in_ecount (NumBuffers) const UINT *pOffsets)                // IN
+ {
+-   static const float dummy[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+-
+    LOG_ENTRYPOINT();
+ 
+    Device *pDevice = CastDevice(hDevice);
+@@ -146,32 +144,12 @@
+       if (resource) {
+          pDevice->vertex_strides[StartBuffer + i] = pStrides[i];
+          vb->buffer_offset = pOffsets[i];
+-         if (vb->is_user_buffer) {
+-            vb->buffer.resource = NULL;
+-            vb->is_user_buffer = false;
+-         }
+          pipe_resource_reference(&vb->buffer.resource, resource);
+       }
+       else {
+          pDevice->vertex_strides[StartBuffer + i] = 0;
+          vb->buffer_offset = 0;
+-         if (!vb->is_user_buffer) {
+-            pipe_resource_reference(&vb->buffer.resource, NULL);
+-            vb->is_user_buffer = true;
+-         }
+-         vb->buffer.user = dummy;
+-      }
+-   }
+-
+-   for (i = 0; i < PIPE_MAX_ATTRIBS; ++i) {
+-      struct pipe_vertex_buffer *vb = &pDevice->vertex_buffers[i];
+-
+-      /* XXX this is odd... */
+-      if (!vb->is_user_buffer && !vb->buffer.resource) {
+-         pDevice->vertex_strides[i] = 0;
+-         vb->buffer_offset = 0;
+-         vb->is_user_buffer = true;
+-         vb->buffer.user = dummy;
++         pipe_resource_reference(&vb->buffer.resource, NULL);
+       }
+    }
+ 
+@@ -274,6 +252,9 @@
+ 
+    unsigned num_elements = pCreateElementLayout->NumElements;
+    unsigned max_elements = 0;
++   /* a register that the layout leaves out, as the one with the vertex number */
++   for (unsigned i = 0; i < PIPE_MAX_ATTRIBS; i++)
++      pElementLayout->state.velems[i].src_format = PIPE_FORMAT_R32_FLOAT;
+    for (unsigned i = 0; i < num_elements; i++) {
+       const D3D10DDIARG_INPUT_ELEMENT_DESC* pVertexElement =
+             &pCreateElementLayout->pVertexElements[i];
+@@ -304,11 +285,6 @@
+       max_elements = MAX2(max_elements, pVertexElement->InputRegister + 1);
+    }
+ 
+-   /* XXX: What do we do when there's a gap? */
+-   if (max_elements != num_elements) {
+-      DebugPrintf("%s: gap\n", __func__);
+-   }
+-
+    pElementLayout->state.count = max_elements;
+ }
+ 
+--- a/src/gallium/frontends/d3d10umd/Query.cpp
++++ b/src/gallium/frontends/d3d10umd/Query.cpp
+@@ -258,6 +258,10 @@
+       ret = true;
+    }
+ 
++   if (state && mocha_screen_lost(pipe->screen)) {
++      SetError(hDevice, D3DDDIERR_DEVICEREMOVED);
++      return;
++   }
+    if (!ret) {
+       SetError(hDevice, DXGI_DDI_ERR_WASSTILLDRAWING);
+       return;
+--- a/src/gallium/frontends/d3d10umd/Rasterizer.cpp
++++ b/src/gallium/frontends/d3d10umd/Rasterizer.cpp
+@@ -56,7 +56,7 @@
+    LOG_ENTRYPOINT();
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+-   struct pipe_viewport_state states[PIPE_MAX_VIEWPORTS];
++   struct pipe_viewport_state states[PIPE_MAX_VIEWPORTS] = {};
+ 
+    ASSERT(NumViewports + ClearViewports <=
+           D3D10_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
+--- a/src/gallium/frontends/d3d10umd/Resource.cpp
++++ b/src/gallium/frontends/d3d10umd/Resource.cpp
+@@ -37,6 +37,7 @@
+ #include "Query.h"
+ 
+ #include "Debug.h"
++#include "mocha_trace.h"
+ 
+ #include "util/u_math.h"
+ #include "util/u_rect.h"
+@@ -197,54 +198,11 @@
+ {
+    LOG_ENTRYPOINT();
+ 
+-   if ((pCreateResource->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) ||
+-       (pCreateResource->pPrimaryDesc &&
+-        pCreateResource->pPrimaryDesc->DriverFlags & DXGI_DDI_PRIMARY_OPTIONAL)) {
+-
+-      DebugPrintf("%s(%dx%dx%d hResource=%p)\n",
+-	       __func__,
+-	       pCreateResource->pMipInfoList[0].TexelWidth,
+-	       pCreateResource->pMipInfoList[0].TexelHeight,
+-	       pCreateResource->pMipInfoList[0].TexelDepth,
+-	       hResource.pDrvPrivate);
+-      DebugPrintf("  ResourceDimension = %u\n",
+-	       pCreateResource->ResourceDimension);
+-      DebugPrintf("  Usage = %u\n",
+-	       pCreateResource->Usage);
+-      DebugPrintf("  BindFlags = 0x%x\n",
+-	       pCreateResource->BindFlags);
+-      DebugPrintf("  MapFlags = 0x%x\n",
+-	       pCreateResource->MapFlags);
+-      DebugPrintf("  MiscFlags = 0x%x\n",
+-	       pCreateResource->MiscFlags);
+-      DebugPrintf("  Format = %s\n",
+-	       FormatToName(pCreateResource->Format));
+-      DebugPrintf("  SampleDesc.Count = %u\n", pCreateResource->SampleDesc.Count);
+-      DebugPrintf("  SampleDesc.Quality = %u\n", pCreateResource->SampleDesc.Quality);
+-      DebugPrintf("  MipLevels = %u\n", pCreateResource->MipLevels);
+-      DebugPrintf("  ArraySize = %u\n", pCreateResource->ArraySize);
+-      DebugPrintf("  pPrimaryDesc = %p\n", pCreateResource->pPrimaryDesc);
+-      if (pCreateResource->pPrimaryDesc) {
+-	 DebugPrintf("    Flags = 0x%x\n",
+-		  pCreateResource->pPrimaryDesc->Flags);
+-	 DebugPrintf("    VidPnSourceId = %u\n", pCreateResource->pPrimaryDesc->VidPnSourceId);
+-	 DebugPrintf("    ModeDesc.Width = %u\n", pCreateResource->pPrimaryDesc->ModeDesc.Width);
+-	 DebugPrintf("    ModeDesc.Height = %u\n", pCreateResource->pPrimaryDesc->ModeDesc.Height);
+-	 DebugPrintf("    ModeDesc.Format = %u)\n",
+-		  pCreateResource->pPrimaryDesc->ModeDesc.Format);
+-	 DebugPrintf("    ModeDesc.RefreshRate.Numerator = %u\n", pCreateResource->pPrimaryDesc->ModeDesc.RefreshRate.Numerator);
+-	 DebugPrintf("    ModeDesc.RefreshRate.Denominator = %u\n", pCreateResource->pPrimaryDesc->ModeDesc.RefreshRate.Denominator);
+-	 DebugPrintf("    ModeDesc.ScanlineOrdering = %u\n",
+-		  pCreateResource->pPrimaryDesc->ModeDesc.ScanlineOrdering);
+-	 DebugPrintf("    ModeDesc.Rotation = %u\n",
+-		  pCreateResource->pPrimaryDesc->ModeDesc.Rotation);
+-	 DebugPrintf("    ModeDesc.Scaling = %u\n",
+-		  pCreateResource->pPrimaryDesc->ModeDesc.Scaling);
+-	 DebugPrintf("    DriverFlags = 0x%x\n",
+-		  pCreateResource->pPrimaryDesc->DriverFlags);
+-      }
+-
+-   }
++   TRACE("CreateResource %u, %ux%ux%u, format %u, usage %u, bind %x, map %x, misc %x, mips %u, array %u%s",
++         pCreateResource->ResourceDimension, pCreateResource->pMipInfoList[0].TexelWidth, pCreateResource->pMipInfoList[0].TexelHeight,
++         pCreateResource->pMipInfoList[0].TexelDepth, pCreateResource->Format, pCreateResource->Usage, pCreateResource->BindFlags,
++         pCreateResource->MapFlags, pCreateResource->MiscFlags, pCreateResource->MipLevels, pCreateResource->ArraySize,
++         pCreateResource->pPrimaryDesc ? ", for a screen" : "");
+ 
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    struct pipe_screen *screen = pipe->screen;
+@@ -253,16 +211,14 @@
+ 
+    memset(pResource, 0, sizeof *pResource);
+ 
+-#if 0
+    if (pCreateResource->pPrimaryDesc) {
+-      pCreateResource->pPrimaryDesc->DriverFlags = DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT;
+-      if (!(pCreateResource->pPrimaryDesc->DriverFlags & DXGI_DDI_PRIMARY_OPTIONAL)) {
+-         // http://msdn.microsoft.com/en-us/library/windows/hardware/ff568846.aspx
++      /* This GPU has no screen: the picture is copied, if the runtime can live with that. */
++      if (!(pCreateResource->pPrimaryDesc->Flags & DXGI_DDI_PRIMARY_OPTIONAL)) {
+          SetError(hDevice, DXGI_DDI_ERR_UNSUPPORTED);
+          return;
+       }
++      pCreateResource->pPrimaryDesc->DriverFlags = DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT;
+    }
+-#endif
+ 
+    pResource->Format = pCreateResource->Format;
+    pResource->MipLevels = pCreateResource->MipLevels;
+@@ -307,10 +263,18 @@
+       }
+    }
+ 
++   /* What others may see belongs to the runtime's resource and says how it is laid out. */
++   bool visible = (pCreateResource->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) || (pCreateResource->BindFlags & D3D10_DDI_BIND_PRESENT);
++   if (visible)
++      mocha_screen_next_resource(screen, (HANDLE)hRTResource.handle, &templat);
++   mocha_screen_may_refuse(screen, true);
+    pResource->resource = screen->resource_create(screen, &templat);
+-   if (!pResource) {
++   mocha_screen_may_refuse(screen, false);
++   if (visible)
++      mocha_screen_next_resource(screen, NULL, NULL);
++   if (!pResource->resource) {
+       DebugPrintf("%s: failed to create resource\n", __func__);
+-      SetError(hDevice, E_OUTOFMEMORY);
++      SetError(hDevice, mocha_screen_lost(screen) ? D3DDDIERR_DEVICEREMOVED : E_OUTOFMEMORY);
+       return;
+    }
+ 
+@@ -418,8 +382,20 @@
+              D3D10DDI_HRESOURCE hResource,                        // IN
+              D3D10DDI_HRTRESOURCE hRTResource)                    // IN
+ {
+-   LOG_UNSUPPORTED_ENTRYPOINT();
+-   SetError(hDevice, E_OUTOFMEMORY);
++   struct pipe_screen *screen = CastPipeContext(hDevice)->screen;
++   Resource *pResource = CastResource(hResource);
++
++   memset(pResource, 0, sizeof *pResource);
++   if (pOpenResource->NumAllocations == 1)
++      pResource->resource = mocha_screen_open(screen, &pOpenResource->pOpenAllocationInfo2[0]);
++   TRACE("OpenResource, %u allocations: %s", pOpenResource->NumAllocations, pResource->resource ? "opened" : "not ours");
++   if (!pResource->resource) {
++      SetError(hDevice, E_OUTOFMEMORY);
++      return;
++   }
++   pResource->MipLevels = 1;
++   pResource->NumSubResources = 1;
++   pResource->transfers = (struct pipe_transfer **)calloc(1, sizeof *pResource->transfers);
+ }
+ 
+ 
+@@ -462,6 +438,8 @@
+    }
+    free(pResource->transfers);
+ 
++   if (pResource->resource)
++      mocha_screen_close(pipe->screen, pResource->resource);
+    pipe_resource_reference(&pResource->resource, NULL);
+ }
+ 
+@@ -519,6 +497,9 @@
+ 
+    assert(SubResource < pResource->NumSubResources);
+ 
++   if (Flags & D3D10_DDI_MAP_FLAG_DONOTWAIT)
++      usage |= PIPE_MAP_DONTBLOCK;
++
+    unsigned level;
+    struct pipe_box box;
+    subResourceBox(resource, SubResource, &level, &box);
+@@ -542,8 +523,14 @@
+                               &pResource->transfers[SubResource]);
+    }
+    if (!map) {
+-      DebugPrintf("%s: failed to map resource\n", __func__);
+-      SetError(hDevice, E_FAIL);
++      SetError(hDevice, mocha_screen_lost(pipe->screen) ? D3DDDIERR_DEVICEREMOVED :
++               Flags & D3D10_DDI_MAP_FLAG_DONOTWAIT ? DXGI_DDI_ERR_WASSTILLDRAWING : E_OUTOFMEMORY);
++      return;
++   }
++   if ((usage & PIPE_MAP_READ) && mocha_screen_lost(pipe->screen)) {
++      /* The GPU stopped before it wrote what is asked for here. */
++      ResourceUnmap(hDevice, hResource, SubResource);
++      SetError(hDevice, D3DDDIERR_DEVICEREMOVED);
+       return;
+    }
+ 
+--- a/src/gallium/frontends/d3d10umd/Shader.cpp
++++ b/src/gallium/frontends/d3d10umd/Shader.cpp
+@@ -236,7 +236,8 @@
+    for (UINT i = 0; i < NumViews; i++) {
+       struct pipe_sampler_view *sampler_view =
+             CastPipeShaderResourceView(phShaderResourceViews[i]);
+-      if (Offset + i < PIPE_MAX_SHADER_SAMPLER_VIEWS) {
++      /* nvc0 has room for as many pictures as samplers and no more */
++      if (Offset + i < PIPE_MAX_SAMPLERS) {
+          sampler_views[Offset + i] = sampler_view;
+       } else {
+          if (sampler_view) {
+@@ -246,11 +247,10 @@
+       }
+    }
+ 
+-   /*
+-    * XXX: Now that the semantics are actually the same in gallium, should
+-    * probably think about not updating all always... It should just work.
+-    */
+-   pipe->set_sampler_views(pipe, shader_type, 0, PIPE_MAX_SHADER_SAMPLER_VIEWS,
++   unsigned count = PIPE_MAX_SAMPLERS;
++   while (count && !sampler_views[count - 1])
++      count--;
++   pipe->set_sampler_views(pipe, shader_type, 0, count,
+                            0, false, sampler_views);
+ }
+ 
+--- a/src/gallium/frontends/d3d10umd/ShaderTGSI.c
++++ b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
+@@ -36,6 +36,7 @@
+ #include "pipe/p_state.h"
+ #include "tgsi/tgsi_ureg.h"
+ #include "tgsi/tgsi_dump.h"
++#include "util/bitscan.h"
+ #include "util/u_memory.h"
+ 
+ #include "ShaderDump.h"
+@@ -234,6 +235,8 @@
+    } clip_distance_mapping[2], cull_distance_mapping[2];
+    uint num_clip_distances_declared;
+    uint num_cull_distances_declared;
++   uint num_clip_components;
++   uint num_cull_components;
+ 
+    struct Shader_call *calls;
+    uint num_calls;
+@@ -607,16 +610,8 @@
+                             TGSI_INTERPOLATE_CONSTANT);
+ 
+    if (dcl_siv_name == D3D10_SB_NAME_IS_FRONT_FACE) {
+-      /* We need to map gallium's front_face to the one expected
+-       * by D3D10 */
+-      struct ureg_dst tmp = ureg_DECL_temporary(ureg);
+-
+-      tmp = ureg_writemask(tmp, TGSI_WRITEMASK_X);
+-
+-      ureg_CMP(ureg, tmp, reg,
+-               ureg_imm1i(ureg, 0), ureg_imm1i(ureg, -1));
+-
+-      reg = ureg_scalar(ureg_src(tmp), TGSI_SWIZZLE_X);
++      /* PIPE_CAP_FS_FACE_IS_INTEGER_SYSVAL: ~0 or 0, just as D3D10 wants it */
++      reg = ureg_scalar(reg, TGSI_SWIZZLE_X);
+    }
+ 
+    dcl_base_input(sx, ureg, dst, reg, dst->base.index[0].imm,
+@@ -2047,13 +2042,18 @@
+             sx.clip_distance_mapping[numcliporcull].tgsi = numcliporcull;
+             if (opcode.dcl_siv_name == D3D10_SB_NAME_CLIP_DISTANCE) {
+                ++sx.num_clip_distances_declared;
++               /* the number of distances, not that of registers */
++               sx.num_clip_components +=
++                  util_bitcount(opcode.dst[0].mask >> D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT);
+                /* re-emit should be safe... */
+                ureg_property(ureg, TGSI_PROPERTY_NUM_CLIPDIST_ENABLED,
+-                             sx.num_clip_distances_declared);
++                             sx.num_clip_components);
+             } else {
+                ++sx.num_cull_distances_declared;
++               sx.num_cull_components +=
++                  util_bitcount(opcode.dst[0].mask >> D3D10_SB_OPERAND_4_COMPONENT_MASK_SHIFT);
+                ureg_property(ureg, TGSI_PROPERTY_NUM_CULLDIST_ENABLED,
+-                             sx.num_cull_distances_declared);
++                             sx.num_cull_components);
+             }
+          } else if (0 && opcode.dcl_siv_name == D3D10_SB_NAME_CULL_DISTANCE) {
+             sx.cull_distance_mapping[sx.num_cull_distances_declared].d3d =
+@@ -2112,8 +2112,8 @@
+          {
+             uint i;
+ 
+-            /* XXX: Add true indexable temps to gallium.
+-             */
++            struct ureg_dst array = ureg_DECL_array_temporary(ureg,
++               opcode.specific.dcl_indexable_temp.count, false);
+ 
+             assert(opcode.specific.dcl_indexable_temp.index <
+                    SHADER_MAX_INDEXABLE_TEMPS);
+@@ -2124,7 +2124,7 @@
+                sx.declared_temps;
+ 
+             for (i = 0; i < opcode.specific.dcl_indexable_temp.count; i++) {
+-               sx.temps[sx.declared_temps + i] = ureg_DECL_temporary(ureg);
++               sx.temps[sx.declared_temps + i] = ureg_dst_array_offset(array, i);
+             }
+             sx.declared_temps += opcode.specific.dcl_indexable_temp.count;
+          }
+--- a/src/gallium/frontends/d3d10umd/State.h
++++ b/src/gallium/frontends/d3d10umd/State.h
+@@ -39,10 +39,12 @@
+ #define SUPPORT_D3D10_1 0
+ #define SUPPORT_D3D11 0
+ 
++#include "mocha_winsys.h"
++
+ 
+ struct Adapter
+ {
+-   struct pipe_screen *screen;
++   MOCHA_GPU_ADAPTER info;
+ };
+ 
+ 
+@@ -66,12 +68,14 @@
+ 
+ struct Device
+ {
++   struct pipe_screen *screen;
+    struct pipe_context *pipe;
+ 
+    struct cso_context *cso;
+    struct pipe_framebuffer_state fb;
+    struct pipe_vertex_buffer vertex_buffers[PIPE_MAX_ATTRIBS];
+    unsigned vertex_strides[PIPE_MAX_ATTRIBS];
++   struct pipe_resource *no_vertices;
+    struct pipe_resource *index_buffer;
+    unsigned restart_index;
+    unsigned index_size;
+@@ -147,6 +151,8 @@
+ {
+    if (FAILED(hr)) {
+       Device *pDevice = CastDevice(hDevice);
++      if (hr != DXGI_DDI_ERR_WASSTILLDRAWING)
++         DebugPrintf("Direct3D is told of the error %08lx", hr);
+       pDevice->UMCallbacks.pfnSetErrorCb(pDevice->hRTCoreLayer, hr);
+    }
+ }
+--- a/src/nouveau/codegen/nv50_ir_from_nir.cpp
++++ b/src/nouveau/codegen/nv50_ir_from_nir.cpp
+@@ -35,6 +35,7 @@
+ #include "tgsi/tgsi_from_mesa.h"
+ 
+ #include <unordered_map>
++#include <algorithm>
+ #include <cstring>
+ #include <list>
+ #include <vector>
+--- a/src/nouveau/codegen/nv50_ir_lowering_nvc0.cpp
++++ b/src/nouveau/codegen/nv50_ir_lowering_nvc0.cpp
+@@ -1325,7 +1325,9 @@
+    if (chipset >= NVISA_GK104_CHIPSET) {
+       if (!txd->tex.target.isArray() && txd->tex.useOffsets)
+          expected_args++;
+-      if (txd->tex.rIndirectSrc >= 0 || txd->tex.sIndirectSrc >= 0)
++      /* two numbers: handleTEX() makes one handle of them and puts it in front */
++      if (txd->tex.rIndirectSrc >= 0 || txd->tex.sIndirectSrc >= 0 ||
++          txd->tex.r != txd->tex.s)
+          expected_args++;
+    } else {
+       if (txd->tex.useOffsets)
+--- a/src/util/u_atomic.h
++++ b/src/util/u_atomic.h
+@@ -22,9 +22,9 @@
+  */
+ #if defined(__sun)
+ #define PIPE_ATOMIC_OS_SOLARIS
+-#elif defined(_MSC_VER)
++#elif defined(_MSC_VER) && !defined(__clang__)
+ #define PIPE_ATOMIC_MSVC_INTRINSIC
+-#elif defined(__GNUC__)
++#elif defined(__GNUC__) || defined(__clang__)
+ #define PIPE_ATOMIC_GCC_INTRINSIC
+ #else
+ #error "Unsupported platform"

@@ -1,0 +1,137 @@
+--- a/drivers/video/sharp-lq079l1sx01.c
++++ b/drivers/video/sharp-lq079l1sx01.c
+@@ -141,21 +141,31 @@
+ 		return ret;
+ 	}
+ 
+-	ret = uclass_get_device_by_phandle(UCLASS_REGULATOR, dev,
+-					   "avdd-supply", &priv->avdd);
++	/*
++	 * The boot loader has left a picture on the panel, and looking up a
++	 * supply switches it off: its GPIO is requested low. Take the panel
++	 * down the way the vendor's kernel does: hold it in reset, then switch
++	 * off VSN, VSP and VDDIO, 10 ms apart. Then give them time to run empty
++	 * before they are switched on again.
++	 */
++	ret = gpio_request_by_name(dev, "reset-gpios", 0,
++				   &priv->reset_gpio,
++				   GPIOD_IS_OUT | GPIOD_IS_OUT_ACTIVE);
+ 	if (ret) {
+-		log_debug("%s: cannot get avdd-supply: ret = %d\n",
++		log_debug("%s: cannot get reser-gpios (%d)\n",
+ 			  __func__, ret);
+ 		return ret;
+ 	}
++	mdelay(10);
+ 
+ 	ret = uclass_get_device_by_phandle(UCLASS_REGULATOR, dev,
+-					   "vddio-supply", &priv->vddio);
++					   "vsn-supply", &priv->vsn);
+ 	if (ret) {
+-		log_debug("%s: cannot get vddio-supply: ret = %d\n",
++		log_debug("%s: cannot get vsn-supply: ret = %d\n",
+ 			  __func__, ret);
+ 		return ret;
+ 	}
++	mdelay(10);
+ 
+ 	ret = uclass_get_device_by_phandle(UCLASS_REGULATOR, dev,
+ 					   "vsp-supply", &priv->vsp);
+@@ -164,19 +174,21 @@
+ 			  __func__, ret);
+ 		return ret;
+ 	}
++	mdelay(10);
+ 
+ 	ret = uclass_get_device_by_phandle(UCLASS_REGULATOR, dev,
+-					   "vsn-supply", &priv->vsn);
++					   "vddio-supply", &priv->vddio);
+ 	if (ret) {
+-		log_debug("%s: cannot get vsn-supply: ret = %d\n",
++		log_debug("%s: cannot get vddio-supply: ret = %d\n",
+ 			  __func__, ret);
+ 		return ret;
+ 	}
++	mdelay(100);
+ 
+-	ret = gpio_request_by_name(dev, "reset-gpios", 0,
+-				   &priv->reset_gpio, GPIOD_IS_OUT);
++	ret = uclass_get_device_by_phandle(UCLASS_REGULATOR, dev,
++					   "avdd-supply", &priv->avdd);
+ 	if (ret) {
+-		log_debug("%s: cannot get reser-gpios (%d)\n",
++		log_debug("%s: cannot get avdd-supply: ret = %d\n",
+ 			  __func__, ret);
+ 		return ret;
+ 	}
+@@ -232,7 +244,7 @@
+ 			  __func__, ret);
+ 		return ret;
+ 	}
+-	udelay(3);
++	mdelay(3);
+ 
+ 	ret = dm_gpio_set_value(&priv->reset_gpio, 1);
+ 	if (ret) {
+@@ -240,7 +252,7 @@
+ 			  __func__, ret);
+ 		return ret;
+ 	}
+-	udelay(3);
++	mdelay(3);
+ 
+ 	ret = dm_gpio_set_value(&priv->reset_gpio, 0);
+ 	if (ret) {
+--- a/drivers/video/tegra/dsi.c
++++ b/drivers/video/tegra/dsi.c
+@@ -933,6 +933,17 @@
+ 			     BIT(25));
+ 	}
+ 
++	if (priv->clk->id == PERIPH_ID_DSI &&
++	    priv->clk_parent->id == CLOCK_ID_DISPLAY) {
++		/* Change DSIA clock parent to PLLD, whatever it was before */
++		struct clk_rst_ctlr *clkrst =
++			(struct clk_rst_ctlr *)NV_PA_CLK_RST_BASE;
++
++		/* DSIA_CLK_SRC */
++		clrbits_le32(&clkrst->crc_pll[CLOCK_ID_DISPLAY].pll_base,
++			     BIT(25));
++	}
++
+ 	if (priv->clk->id == PERIPH_ID_DSIB &&
+ 	    priv->clk_parent->id == CLOCK_ID_DISPLAY) {
+ 		/* Change DSIB clock parent to match DSIA */
+@@ -1041,8 +1052,6 @@
+ 	priv->video_fifo_depth = 1920;
+ 	priv->host_fifo_depth = 64;
+ 
+-	tegra_dsi_ganged_probe(dev);
+-
+ 	ret = reset_get_by_name(dev, "dsi", &reset_ctl);
+ 	if (ret) {
+ 		log_debug("%s: reset_get_by_name() failed: %d\n",
+@@ -1050,6 +1059,14 @@
+ 		return ret;
+ 	}
+ 
++	/*
++	 * The boot loader may still be sending a picture. Stop it before the
++	 * other link, the clocks and the panel are touched.
++	 */
++	reset_assert(&reset_ctl);
++
++	tegra_dsi_ganged_probe(dev);
++
+ 	ret = uclass_get_device_by_phandle(UCLASS_REGULATOR, dev,
+ 					   "avdd-dsi-csi-supply", &priv->avdd);
+ 	if (ret)
+@@ -1108,8 +1125,6 @@
+ 
+ 	tegra_dsi_get_format(device->format, &priv->format);
+ 
+-	reset_assert(&reset_ctl);
+-
+ 	ret = regulator_set_enable_if_allowed(priv->avdd, true);
+ 	if (ret && ret != -ENOSYS)
+ 		return ret;

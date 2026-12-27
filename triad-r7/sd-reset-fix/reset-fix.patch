@@ -1,0 +1,98 @@
+--- a/windows-desktop/sdmmc3-driver/mochasd3.c
++++ b/windows-desktop/sdmmc3-driver/mochasd3.c
+@@ -249,6 +249,10 @@
+  * the port re-enter on another processor. 15035 queues one completion DPC per slot. */
+ static VOID MochaCompleteLocked(MOCHA_SLOT *s, PSDPORT_REQUEST r, NTSTATUS status, KIRQL oldIrql)
+ {
++    /* Only the port's own request timer puts this status into an active request, and its error recovery
++     * then finishes the request. A card pull, a late interrupt or a full reset in between must not. */
++    BOOLEAN expired = r->Status == STATUS_IO_TIMEOUT;
++    if (expired) status = STATUS_IO_TIMEOUT;
+     if (s->TransferRequest == r && (!s->Remaining ||
+         (!NT_SUCCESS(status) && status != STATUS_MORE_PROCESSING_REQUIRED))) {
+         s->TransferRequest = NULL;
+@@ -259,7 +263,7 @@
+     r->Status = status;
+     s->Host.OutstandingRequests[0] = NULL;
+     KeReleaseSpinLock(&s->RequestLock, oldIrql);
+-    SdPortCompleteRequest(r, status);
++    if (!expired) SdPortCompleteRequest(r, status);
+ }
+ 
+ static NTSTATUS MochaReset(MOCHA_SLOT *s, SDPORT_RESET_TYPE type)
+@@ -302,6 +306,15 @@
+     s->Remaining = 0;
+     s->EarlyEvents = 0;
+     s->TransferStatus = interrupted; /* A queued StartTransfer still owns its completion. */
++    if (type != SdResetTypeAll) {
++        /* Only the error recovery of 15035 sdport resets the lines, and it finishes the failed request
++         * itself afterwards. A request is still active here when its interrupt never came and the port's
++         * own timer ran out (1 s for a command, 10 s for data). Completing it as well would finish the
++         * same IRP twice: bug check 0x44, or 0xA when its memory is already in use again. */
++        h->OutstandingRequests[0] = NULL;
++        s->TransferRequest = NULL;
++        active = NULL;
++    }
+     if (active) MochaCompleteLocked(s, active, interrupted, oldIrql);
+     else KeReleaseSpinLock(&s->RequestLock, oldIrql);
+     return i == 100 ? STATUS_IO_TIMEOUT : STATUS_SUCCESS;
+@@ -549,7 +562,7 @@
+     KeAcquireSpinLock(&s->RequestLock, &oldIrql);
+     if (s->Resetting) {
+         KeReleaseSpinLock(&s->RequestLock, oldIrql);
+-        return; /* The reset completes the active phase after the hardware settles. */
++        return; /* A full reset completes the active request afterwards; after a line reset the port does. */
+     }
+     if (errors) {
+         status = SdhcConvertErrorToStatus((USHORT)errors);
+--- a/windows-desktop/sdmmc3-driver/test_driver.py
++++ b/windows-desktop/sdmmc3-driver/test_driver.py
+@@ -362,14 +362,36 @@
+ 
+     for reset_ok,expected in [(True,0xc0000120),(False,TIMEOUT)]:
+         h.self_clear_reset=reset_ok
++        # A line reset belongs to the port's error recovery, which finishes the request itself.
++        for line in (2,3):
++            h.request(24,2); check(h.issue()==PENDING,'line reset, active command')
++            check(h.bus(2,line)==(OK if reset_ok else TIMEOUT) and not h.completed,'the line reset completed the request as well')
++            h.dpc(0xffff,1); h.put(REQUEST,3); check(h.issue()==BUSY and not h.completed,'late interrupt or StartTransfer completed it')
++            h.request(24,2); check(h.issue()==PENDING,'no new command after the line reset'); h.dpc(1|0x10); h.finish_one(OK)
++            check(h.bus(2,line)==(OK if reset_ok else TIMEOUT),'line reset between phases')
++            h.put(REQUEST,3); check(h.issue()==BUSY,'StartTransfer after the line reset'); h.dpc(0xffff,1); h.finish_one(OK)
++            check(not any(w[0]==0x20 for w in h.writes),'FIFO after line reset')
++            h.request(0,response=1); check(h.issue()==PENDING,'no new command after the second line reset'); h.dpc(1); h.finish_one(OK)
+         h.request(24,2); check(h.issue()==PENDING,'reset active command')
+-        check(h.bus(2,3)==(OK if reset_ok else TIMEOUT),'active reset status')
++        check(h.bus(2,1)==(OK if reset_ok else TIMEOUT),'active reset status')
+         h.finish_one(expected); h.dpc(0xffff,1); h.finish_one(expected)
+         h.request(24,2); check(h.issue()==PENDING,'reset between phases')
+-        h.dpc(1|0x10); h.finish_one(OK); h.bus(2,3); h.finish_one(OK)
++        h.dpc(1|0x10); h.finish_one(OK); h.bus(2,1); h.finish_one(OK)
+         h.put(REQUEST,3); h.issue_error(expected,2)
+         check(not any(w[0]==0x20 for w in h.writes),'FIFO after reset')
+-    done('reset of an outstanding command or queued PIO, cancellation/timeout completed exactly once')
++    h.self_clear_reset=True
++    for name in ('interrupt','error','removal','full reset'):
++        # The port's timer has stored its status in the request; from then on the port finishes it.
++        h.request(24,2); check(h.issue()==PENDING,'expired request'); h.put(REQUEST+0x54,TIMEOUT)
++        if name=='interrupt': h.dpc(1|0x10)
++        elif name=='error': h.dpc(0x8000,2)
++        elif name=='removal': ret,ev,err,chg=h.interrupt(0x80); check(ret==1 and chg==1 and err,'removal IRQ'); h.dpc(ev,err)
++        else: check(h.bus(2,1)==OK,'full reset')
++        check(not h.completed and h.get(REQUEST+0x54)==TIMEOUT,name+' finished an expired request as well')
++        h.put(REQUEST,3); check(h.issue()==BUSY and not h.completed,'StartTransfer of an expired request')
++        check(h.call('MochaGetCardDetectState',SLOT)==1,'rescan')
++        h.request(0,response=1); check(h.issue()==PENDING,'no new command after an expired request'); h.dpc(1); h.finish_one(OK)
++    done('full reset of an outstanding command or queued PIO completed exactly once, line reset left to the port')
+ 
+     for direction,cmd,ready in [(0,0,0),(1,17,0x20),(2,24,0x10)]:
+         h.request(cmd,direction,size=8,response=2 if direction else 1)
+@@ -481,7 +503,7 @@
+             h.put(REQUEST+8+34,7,2)
+         elif case.startswith('reset'):
+             h.self_clear_reset = expected!=TIMEOUT
+-            check(h.bus(2,3)==(OK if h.self_clear_reset else TIMEOUT),'joint reset status')
++            check(h.bus(2,1)==(OK if h.self_clear_reset else TIMEOUT),'joint reset status')
+         # Even a fresh data command or CMD12 cannot displace the original port's queued phase.
+         uc.mem_write(OTHER,bytes(uc.mem_read(REQUEST,0x100)))
+         for typ,index in [(2,24),(1,12)]:

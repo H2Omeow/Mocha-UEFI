@@ -1,0 +1,173 @@
+diff --git a/battery/bus2.c b/battery/bus2.c
+index a477dbe..3713b46 100644
+--- a/battery/bus2.c
++++ b/battery/bus2.c
+@@ -22,7 +22,7 @@
+ #define PAUSE_US 50
+ 
+ static const struct { ULONG base, bytes; } windows[4] = {
+-    { 0x60006000, 0x500 }, { 0x6000d000, 0x800 }, { 0x70003000, 0x400 }, { 0x7000c000, 0x800 }
++    { 0x60006000, 0x530 }, { 0x6000d000, 0x800 }, { 0x70003000, 0x400 }, { 0x7000c000, 0x800 }
+ };
+ 
+ static ULONG get(PUCHAR base, ULONG offset)
+@@ -121,14 +121,15 @@ static VOID header(PMOCHA_BUS2 b, ULONG length, ULONG flags)
+     put(bus, 0x50, flags);
+ }
+ 
+-NTSTATUS mocha_bus2_read(PMOCHA_BUS2 b, UCHAR chip, UCHAR reg, ULONG bytes, USHORT *value)
++/* Reads one or two bytes into *value, or writes the one that is in it, if bytes is 0. */
++static NTSTATUS transfer(PMOCHA_BUS2 b, UCHAR chip, UCHAR reg, ULONG bytes, USHORT *value)
+ {
+     const ULONG wire = (ULONG)chip << 1, last = 1u << 17, again = 1u << 16, from = 1u << 19;
+     NTSTATUS status;
+     PUCHAR bus;
+     LARGE_INTEGER wait;
+     ULONGLONG begin;
+-    BOOLEAN have = FALSE, late;
++    BOOLEAN have = !bytes, late;
+     ULONG i, irq, fifo, word = 0;
+ 
+     if (!b->i2c) return STATUS_DEVICE_NOT_READY;
+@@ -142,9 +143,14 @@ NTSTATUS mocha_bus2_read(PMOCHA_BUS2 b, UCHAR chip, UCHAR reg, ULONG bytes, USHO
+     KeStallExecutionProcessor(PAUSE_US);
+     status = STATUS_IO_TIMEOUT;
+     put(bus, 0x68, 0xff);
+-    header(b, 1, wire | again);
+-    put(bus, 0x50, reg);
+-    header(b, bytes, wire | from | last);
++    if (bytes) {
++        header(b, 1, wire | again);
++        put(bus, 0x50, reg);
++        header(b, bytes, wire | from | last);
++    } else {
++        header(b, 2, wire | last);
++        put(bus, 0x50, reg | (ULONG)*value << 8);
++    }
+     begin = KeQueryInterruptTime();
+     for (i = 0;; ++i) {
+         /* The clock before the registers: whatever the controller has done while this thread had to wait still counts. */
+@@ -177,6 +183,18 @@ NTSTATUS mocha_bus2_read(PMOCHA_BUS2 b, UCHAR chip, UCHAR reg, ULONG bytes, USHO
+         b->ready = FALSE;                           /* the next question resets the controller, with whatever is left in it */
+         return status;
+     }
+-    *value = (USHORT)(bytes == 1 ? word & 0xff : word);
++    if (bytes) *value = (USHORT)(bytes == 1 ? word & 0xff : word);
+     return STATUS_SUCCESS;
+ }
++
++NTSTATUS mocha_bus2_read(PMOCHA_BUS2 b, UCHAR chip, UCHAR reg, ULONG bytes, USHORT *value)
++{
++    return transfer(b, chip, reg, bytes, value);
++}
++
++NTSTATUS mocha_bus2_write(PMOCHA_BUS2 b, UCHAR chip, UCHAR reg, UCHAR value)
++{
++    USHORT data = value;
++
++    return transfer(b, chip, reg, 0, &data);
++}
+diff --git a/battery/bus2.h b/battery/bus2.h
+index d8634cc..f76ff2f 100644
+--- a/battery/bus2.h
++++ b/battery/bus2.h
+@@ -1,5 +1,5 @@
+-/* I2C2 of the Tegra K1 and the two chips on it that know about the battery: the gauge bq27520 and the charger bq24192. Nothing here writes a
+- * register of either chip. Nobody else uses this bus, neither the firmware nor another driver. */
++/* I2C2 of the Tegra K1 and the two chips on it that know about the battery: the gauge bq27520 and the charger bq24192. The battery only reads. The
++ * plug (usbdev.h) writes three registers of the charger. Nobody else uses this bus, neither the firmware nor another driver. */
+ #ifndef MOCHA_BUS2_H
+ #define MOCHA_BUS2_H
+ #include <ntddk.h>
+@@ -22,5 +22,7 @@ VOID mocha_bus2_close(PMOCHA_BUS2 b);
+ /* Reads one or two registers, the lower one into the low byte. Passive level: the gauge may hold the clock for a while. STATUS_IO_TIMEOUT: the bus
+  * was silent for all of LIMIT_MS, and further questions would be too. */
+ NTSTATUS mocha_bus2_read(PMOCHA_BUS2 b, UCHAR chip, UCHAR reg, ULONG bytes, USHORT *value);
++/* One register of the charger. After an error it may have been written or not. */
++NTSTATUS mocha_bus2_write(PMOCHA_BUS2 b, UCHAR chip, UCHAR reg, UCHAR value);
+ 
+ #endif
+diff --git a/touch/vhf/driver.c b/touch/vhf/driver.c
+index d28b81e..7d5d8b7 100644
+--- a/touch/vhf/driver.c
++++ b/touch/vhf/driver.c
+@@ -4,6 +4,7 @@
+ #include "poll.h"
+ #include "keydev.h"
+ #include "batdev.h"
++#include "usbdev.h"
+ 
+ /* This GUID and variable are shared with the firmware runtime service. */
+ static GUID mocha_guid = { 0x885735a1, 0xb302, 0x48d0,
+@@ -25,6 +26,7 @@ typedef struct _MOCHA_DEVICE {
+     BOOLEAN own;        /* the driver reads the touch chip itself, not the firmware */
+     ULONG skipped;
+     MOCHA_BATDEV battery;
++    MOCHA_USBDEV usb;
+ } MOCHA_DEVICE, *PMOCHA_DEVICE;
+ 
+ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MOCHA_DEVICE, MochaContext)
+@@ -41,6 +43,7 @@ EVT_WDFDEVICE_WDM_IRP_PREPROCESS MochaControl;
+ EVT_WDF_DEVICE_SELF_MANAGED_IO_INIT MochaSelfManagedInit;
+ EVT_WDF_DEVICE_SELF_MANAGED_IO_CLEANUP MochaSelfManagedCleanup;
+ EVT_WDF_TIMER MochaBatteryTimer;
++EVT_WDF_TIMER MochaUsbTimer;
+ 
+ static ULONG clock_units(ULONG divisor)
+ {
+@@ -216,6 +219,7 @@ NTSTATUS MochaPrepare(WDFDEVICE wdf_device, WDFCMRESLIST raw, WDFCMRESLIST trans
+         /* Without the keys the touch screen still works. The reason is in the notes. */
+         (void)mocha_keydev_create(&device->keys, wdf_device);
+         mocha_batdev_open(&device->battery);
++        mocha_usbdev_open(&device->usb);
+     }
+     return status;
+ }
+@@ -225,6 +229,7 @@ NTSTATUS MochaRelease(WDFDEVICE wdf_device, WDFCMRESLIST translated)
+     PMOCHA_DEVICE device = MochaContext(wdf_device);
+     UNREFERENCED_PARAMETER(translated);
+     mocha_keydev_destroy(&device->keys);
++    mocha_usbdev_close(&device->usb);
+     mocha_batdev_close(&device->battery);
+     if (device->vhf) {
+         VhfDelete(device->vhf, TRUE);
+@@ -256,6 +261,7 @@ NTSTATUS MochaD0Entry(WDFDEVICE wdf_device, WDF_POWER_DEVICE_STATE previous)
+     publish(device);
+     WdfTimerStart(device->timer, WDF_REL_TIMEOUT_IN_MS(1));
+     mocha_batdev_start(&device->battery);
++    mocha_usbdev_start(&device->usb);
+     WdfWaitLockRelease(device->lock);
+     return STATUS_SUCCESS;
+ }
+@@ -275,6 +281,7 @@ NTSTATUS MochaD0Exit(WDFDEVICE wdf_device, WDF_POWER_DEVICE_STATE target)
+     mocha_keydev_stop(&device->keys);
+     mocha_stop(&device->poll, clock_units(10000), emit_report, device);
+     publish(device);
++    mocha_usbdev_stop(&device->usb);
+     mocha_batdev_stop(&device->battery);
+     return STATUS_SUCCESS;
+ }
+@@ -296,6 +303,11 @@ VOID MochaBatteryTimer(WDFTIMER timer)
+     mocha_batdev_round(&MochaContext((WDFDEVICE)WdfTimerGetParentObject(timer))->battery);
+ }
+ 
++VOID MochaUsbTimer(WDFTIMER timer)
++{
++    mocha_usbdev_round(&MochaContext((WDFDEVICE)WdfTimerGetParentObject(timer))->usb);
++}
++
+ NTSTATUS MochaDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
+ {
+     WDF_PNPPOWER_EVENT_CALLBACKS power;
+@@ -346,7 +358,10 @@ NTSTATUS MochaDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
+         timer.UseHighResolutionTimer = FALSE;
+         status = WdfTimerCreate(&timer, &attributes, &device->timer);
+     }
+-    if (NT_SUCCESS(status)) (void)mocha_batdev_create(&device->battery, wdf_device, MochaBatteryTimer);
++    if (NT_SUCCESS(status)) {
++        (void)mocha_batdev_create(&device->battery, wdf_device, MochaBatteryTimer);
++        (void)mocha_usbdev_create(&device->usb, &device->battery, wdf_device, MochaUsbTimer);
++    }
+     return status;
+ }
+ 

@@ -1,0 +1,15 @@
+#!/bin/sh
+# 打开刷系统工具。双击不行的话：右键 → 作为程序运行
+here=$(dirname "$(readlink -f "$0")")
+for m in gi; do /usr/bin/python3 -c "import $m" 2>/dev/null || missing=python3-gi; done
+/usr/bin/python3 -c "import gi; gi.require_version('Gtk','4.0'); gi.require_version('Adw','1')" 2>/dev/null || missing="python3-gi gir1.2-gtk-4.0 gir1.2-adw-1"
+[ -x /usr/sbin/mkntfs ] || missing="$missing ntfs-3g"
+[ -x "$here/程序/tools/wimlib-imagex" ] || command -v wimlib-imagex >/dev/null || missing="$missing wimtools"
+[ -x /usr/bin/pkexec ] || missing="$missing pkexec"
+if [ -n "$missing" ]; then
+  text="电脑上缺少这些软件包：$missing"
+  echo "$text"
+  command -v zenity >/dev/null && zenity --error --title=刷系统 --text="$text"
+  exit 1
+fi
+exec /usr/bin/python3 -B "$here/程序/刷系统.py" "$@"

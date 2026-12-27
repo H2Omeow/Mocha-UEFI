@@ -1,0 +1,45 @@
+# Does this DXGI adapter belong to the Mocha GPU?
+
+**Not established by the released draw check.** The [released comparison](<../../cpu-gpu-check/display.c#L24-L32>) checks that D3D actually used the selected local NVIDIA adapter (vendor, device ID and both halves of its LUID). Its [readback](<../../cpu-gpu-check/display.c#L50-L58>) verifies all 16 RGBA pixels and checks the device was not removed. Neither step asks PnP who owns that adapter. The [existing board-node probe](<../../gpu-r6/native-node/node.c#L147-L161>) identifies the ACPI hardware ID and enumerator but does not acquire a DXGI LUID. An unrelated local NVIDIA adapter can meet both graphics checks while a Mocha devnode exists elsewhere.
+
+**Counterexample, not a hardware result:** the hash-pinned [release executable](<../../build/windows-cpu-gpu-15035-r6/check-v2/MochaCompute.exe>) (`ac779bf1893ae88cd05f648a7386c276ce006e12220e94fb38a4c89e33f46687`) returned 0 and `draw.verified=local_nvidia_luid_and_16_pixels` on the foreign-owner ARM fixture. It issued zero board queries. With the same graphics data and owner fixture, the private overlay returns 2 with `draw.board_refusal=foreign_interface_owner` and does not load D3D or draw. This is a counterexample to *board attribution*, not a defect in the released pixel comparison.
+
+## Private acceptance rule
+
+The [source overlay](<display.patch>) is applied only to a temporary copy of the frozen draw code. [Board identity](<binding.c#L77-L109>) and [interface ownership](<binding.c#L111-L162>) add the following requirements:
+
+1. Enumerate **present** ACPI nodes. Require exactly one with the exact `ACPI\MOCH0016` member of the typed hardware-ID list, ACPI enumerator, canonical full instance ID matching the enumerated ID, started status, and no reported problem. A hardware ID by itself is not a unique instance. No literal instance suffix is assumed; `_UID` in the board description is not a Windows instance-ID receipt. If an ACPI candidate cannot be inspected, uniqueness is unproven.
+2. Ask `DisplayConfigGetDeviceInfo(GET_ADAPTER_NAME)` about the selected adapter's entire LUID. Pass the returned opaque path unchanged to `SetupDiOpenDeviceInterfaceW` in a fresh, local information set. Require an active, not-removed interface. `SetupDiGetDeviceInterfaceDetailW` returns its path and *owning* `SP_DEVINFO_DATA.DevInst`: require an exact (ASCII-case-insensitive) path match and the same DEVINST as the unique board. No device-class GUID or path syntax is assumed. A sibling or child with a different DEVINST does not qualify.
+3. Only then enter the existing draw. Require its original unique nonsoftware/nonremote NVIDIA selection, device/LUID checks, draw, readback and removal check. Repeat the entire join with the LUID returned by the **actual D3D device** after readback. Require the same LUID, full instance ID, DEVINST and opaque path observed before draw; otherwise withhold success. Only this private route emits `draw.verified=board_luid_and_16_pixels`. An early refusal returns 2; a failed post-readback recheck returns 4. Inventory remains inventory.
+
+These are process-local snapshots, **not an atomic lock or cross-boot identity**. An inaccessible console/session, unsupported CCD path, missing driver/interface/runtime, duplicate exact board nodes, failed metadata lookup, or observed change cannot pass. Some valid arrangements may be refused. The new diagnostics print stage and numeric code, not the full PnP instance ID or opaque path. The existing DXGI inventory still reports LUIDs. SetupAPI only adds metadata to a disposable information set; it neither opens a device for I/O nor changes PnP state. There is no fallback based on a friendly name, vendor alone, substring, PCI ID, registry string, active display output, or direct device access.
+
+## What is actually available
+
+The [verifier](<check.py>) checks the complete held MinGW-w64 11.0.1-3build1 header tree against its cached archive (SHA-256 `4a42fd30fbc3838c58c929d8a4882682fc12408bb7a0e6cafa913c0f0a57c187`). These are compile-time declarations, **not** assumed evidence of a 15035 export. In the [held display header](<../../build/windows-avwifi-15035/check/sdk/usr/share/mingw-w64/include/wingdi.h#L2257-L2320>), GET_ADAPTER_NAME is 4, the ARM32 header is 20 bytes and the adapter-name packet is 276 bytes (128 WCHAR path). The [SetupAPI structures/flags](<../../build/windows-avwifi-15035/check/sdk/usr/share/mingw-w64/include/setupapi.h#L403-L435>) and [entry points](<../../build/windows-avwifi-15035/check/sdk/usr/share/mingw-w64/include/setupapi.h#L1563-L1604>) define the separate interface and owner outputs. Public contract references: [adapter name](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-displayconfig_adapter_name), [open interface metadata](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupdiopendeviceinterfacew), [get detail and device information](https://learn.microsoft.com/en-us/windows/win32/api/setupapi/nf-setupapi-setupdigetdeviceinterfacedetailw). The verifier needs no network.
+
+Read-only inspection of index 1 of each held WIM verified ARM32 (ARCH=5), build 15035, normal PE32/ARMNT executable Thumb exports and their actual RVAs. Provider hashes and every used RVA are printed by the verifier.
+
+| Held image, index 1 (SHA-256) | Identity providers | Draw providers in System32 |
+| --- | --- | --- |
+| [Enterprise](<../../.deps/windows-media/15035-arm32/sources/install.wim>), `527e6fa915058247ff3e3bf886dc74fff1132044e574a92fcf5b7463fca5b178` | 6 CfgMgr32, 4 SetupAPI, 1 User32 entry points | CreateDXGIFactory1 @0x2a1c1, D3D11CreateDevice @0x97991, D3DCompile @0x14d8d1 |
+| [Passive WinPE](<../../build/windows-triad-r7/media/pe1/boot.wim>), `51d4b423ac29b2a128248dee001813e587df6607d237d3339d335934d679e561` ([field-image receipt](<../../build/windows-triad-r7/ram-passive-pe1/verification.json#L48>)) | All 11; the three provider DLLs are byte-identical to Enterprise | None of the probe's System32 libraries: dxgi.dll, d3d11.dll or d3dcompiler_47.dll |
+| [Menu 9 RAM candidate](<../audio-host-path-field/README.md>), embedded WIM `d3ca4c7af415573f369c5ce79a41445f9c27bae18b488e8f6df982f0321ffaa3` | All 11, with the same DLL hashes and export RVAs as passive WinPE | System32 lacks all three draw libraries |
+
+Both images have `DisplayConfigGetDeviceInfo@0x53b01`, `SetupDiOpenDeviceInterfaceW@0x22cd1` and `SetupDiGetDeviceInterfaceDetailW@0x22b31`. Identity DLL SHA-256: CfgMgr32 `8a85641b779836b238a96a55a2b62108ae213e4e686f352ee5173f428fb1bb6f`; SetupAPI `c3ebd083aa036d9b23f1addb7fa2fd92328644c15ca5e84de48f0584f811c5c5`; User32 `fe66c5e50c3c39a37e65c7e9ad6fbf582bd04b755494ba3fdba4065f047f88ee`. Export availability does not imply the calls will succeed or report a GPU.
+
+The [2 December inventory](<../2026-12-02-passive-pe1-run2.json#L25>) reported a candidate with Code 28 but did not give the final exact-node count. The [5 December inventory](<../2026-12-05-passive-state-origin-gpu.json#L24>) reported exactly one present target, still not started, without a selected driver or allocated resources. Neither field run supplied a board-owned adapter LUID or a pixel readback. A [separate host readback of the 5 December image](<../gpu-inbox-scope/README.md>) confirms that it also lacks the three runtime libraries needed by this test.
+
+## Reproduce offline
+
+From the Mocha project root:
+
+~~~sh
+/usr/bin/python3 -B triad-r7/gpu-identity/check.py
+~~~
+
+The verifier reuses the frozen release build and Unicorn [ARM harness](<../../cpu-gpu-check/test_arm.py>) and its [graphics model](<../../cpu-gpu-check/test_display.py>); [additional fixtures](<fixtures.py>) model only Windows/COM responses. It first exercises the held release counterexample, then applies the private patch, independently builds twice with the held LLVM/SDK/15035 exports and audits the final imports. Both private test PEs were 12,800 bytes, SHA-256 `8ea512d1835b62d056f2e4444c733862994e0e0a36efc48dd6b47ce11f99bde6`. Executing their actual ARM/Thumb draw path yielded **50 cases passed**: 33 pre-draw refusals, 5 post-readback refusals, 10 existing display paths and 2 synthetic successes. Cases include foreign owner, absent/duplicate board, Code 28, prefix lookalikes, malformed lengths, inactive/removed interface, metadata errors, changed owner/instance/link after readback, mismatched actual adapter and bad pixels. The success fixture checks all pixels and leaves no live information set, COM references, maps or modules in the model.
+
+After the CPU inventory changes, two offline builds of the temporary overlay produced the same 13,312-byte ARM executable, SHA-256 `bb3f4bedad561082f9b48987fbd956f2692cb7356de58d3585a74612c77f9c66`. All 50 draw and identity cases passed again, including the five post-readback refusals.
+
+Only source, patch, tests and this note are retained. The verifier removes extracted DLLs, disposable sources, import libraries, objects, maps and test executables on leaving its temporary directory. It does not publish or package the executable, change release sources, mount an image, or install anything.

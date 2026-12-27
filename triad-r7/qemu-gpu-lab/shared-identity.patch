@@ -1,0 +1,8 @@
+--- a/start_resources.c
++++ b/start_resources.c
+@@ -127,1 +127,1 @@
+-static NTSTATUS CheckPdo(PDEVICE_OBJECT pdo)
++NTSTATUS MochaGpuCheckAdapterPdo(PDEVICE_OBJECT pdo)
+@@ -178,1 +178,1 @@
+-    st = CheckPdo(addPdo);
++    st = MochaGpuCheckAdapterPdo(addPdo);
