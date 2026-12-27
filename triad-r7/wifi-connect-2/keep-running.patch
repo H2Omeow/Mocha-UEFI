@@ -1,0 +1,983 @@
+diff --git a/wifi/chip.c b/wifi/chip.c
+index 657d5da..f1aa398 100644
+--- a/wifi/chip.c
++++ b/wifi/chip.c
+@@ -107,10 +107,22 @@ static mw_result identify(const struct mw_transport *t, unsigned fn)
+     if (r) return r;
+     return cis.vendor==MW_VENDOR && cis.product==MW_DEVICE ? MW_OK:MW_MISMATCH;
+ }
++/* A chip that sleeps does not get function 1 ready. Wake it as dhdsdio_clk_kso_enab() does: ask it to keep the SDIO core on until it
++   says so, and for the slow clock. The first requests may go unanswered. */
++static void wake(const struct mw_transport *t)
++{
++    mw_u8 value; unsigned i;
++    for (i=0;i<20;i++) {
++        (void)wb(t,SLEEPCSR,1); t->delay_us(t->io.context,5000); (void)wb(t,CLKCSR,0x28);
++        if (!rb(t,SLEEPCSR,&value) && (value&3)==3) return;
++    }
++}
+ mw_result mw_chip_boot(struct mw_chip *c,const struct mw_transport *t,const struct mw_firmware *fw)
+ {
+-    mw_u32 chip,cap,banks,info,ram=0,v,vec; unsigned i;
+-    c->step=3; TRY(t->enable(t->io.context,1,1)); c->f1=1;
++    mw_u32 chip,cap,banks,info,ram=0,v,vec; unsigned i; mw_result r;
++    c->step=3; r=t->enable(t->io.context,1,1);
++    if (r==MW_TIMEOUT) { wake(t); r=t->enable(t->io.context,1,1); }
++    TRY(r); c->f1=1;
+     TRY(t->enable(t->io.context,2,0));
+     c->step=4; TRY(clock_request(t,0x28,0xc0,0x21));
+     c->step=2; TRY(identify(t,0)); TRY(identify(t,1)); TRY(identify(t,2));
+@@ -134,11 +146,13 @@ mw_result mw_chip_boot(struct mw_chip *c,const struct mw_transport *t,const stru
+     if (c->sdio.rev<15) TRY(wb(t,WATERMARK,8));
+     return MW_OK;
+ }
++/* Function 1 stays on, as in the stock driver (dhd_bus_stop(), dhdsdio_release_dongle()): switched off and without a clock the chip
++   falls asleep, and on the board function 1 did not get ready again. So the slow clock stays on too, as during the upload. */
+ void mw_chip_off(struct mw_chip *c,const struct mw_transport *t)
+ {
+     if (c->f1 && c->sdio.base) (void)wr(t,c->sdio.base+0x24,0);
+     if (c->f2) (void)t->enable(t->io.context,2,0);
+     if (c->f1 && c->cpu.wrapper) (void)set_reset(t,c->cpu.wrapper,0x20,0x20,1,0x20);
+-    if (c->f1) { (void)wb(t,CLKCSR,0); (void)t->enable(t->io.context,1,0); }
++    if (c->f1) (void)wb(t,CLKCSR,0x21);
+     c->f1=c->f2=0;
+ }
+diff --git a/wifi/fullmac.c b/wifi/fullmac.c
+index d5f73ad..aaad2c7 100644
+--- a/wifi/fullmac.c
++++ b/wifi/fullmac.c
+@@ -6,7 +6,12 @@
+ #define MAX_FRAME (MAX_CONTROL+512u)
+ #define MAX_SCAN_CHANNELS 64u /* OEM WL_NUMCHANNELS, uint32 list returned by ioctl 217 */
+ #define WLC_GET_VERSION 1u
++#define WLC_UP 2u
++#define WLC_DOWN 3u
+ #define WLC_SET_PASSIVE_SCAN 49u
++#define WLC_SCAN 50u
++#define WLC_DISASSOC 52u
++#define LINK_DOWN_MS 500u   /* how long the stock driver waits for the end of a connection before it begins the next one */
+ #define WL_SCANFLAGS_PASSIVE 0x01u
+ #define WLC_GET_VALID_CHANNELS 217u
+ #define FRAMECTRL 0x1000du  /* F1 SBSDIO_FUNC1_FRAMECTRL; bit 0 terminates the current read frame, bit 1 the write frame */
+@@ -33,7 +38,7 @@ struct mw_fullmac {
+     unsigned ioctl_version, scan_bands; mw_u8 scan_channels[32]; struct mw_ssid scan_ssid;
+     mw_u16 glom_lengths[64]; mw_u8 glom[32768];
+     mw_u8 rx[MAX_FRAME], txbuf[MAX_FRAME], control[MAX_CONTROL], work[MAX_CONTROL];
+-    mw_u8 vendor[512]; unsigned vendor_size;
++    mw_u8 vendor[512]; unsigned vendor_size, leaving, keyed;
+ };
+ static void copy(void *out,const void *in,unsigned n) { mw_u8 *d=out; const mw_u8 *s=in; while(n--) *d++=*s++; }
+ static void fill(void *out,mw_u8 b,unsigned n) { mw_u8 *d=out; while(n--) *d++=b; }
+@@ -143,6 +148,7 @@ static mw_result event(struct mw_fullmac *f,const mw_u8 *p,unsigned n)
+     if(f->cb.note) f->cb.note(f->cb.context,MW_NOTE_EVENT,kind|(mw_u32)flags<<16,status,reason);
+     if(kind==17) { if(f->cb.mic && f->phase==MW_PHASE_ASSOCIATED) f->cb.mic(f->cb.context,!!(flags&4)); return MW_OK; }
+     if(kind==41) { f->fwer=status; return MW_FIRMWARE; }
++    if(kind==0 || (kind==16 && !(flags&1))) f->leaving=0; /* the last word of a connection or of an attempt */
+     /* As wl_is_linkup() and wl_is_nonetwork(): a link event with the link flag or SET_SSID, whichever comes first. */
+     if(f->phase==MW_PHASE_ASSOCIATING && (kind==0 || (kind==16 && (status==3 || (flags&1))))) {
+         link(f,!status,p+48,status,reason);
+@@ -353,13 +359,19 @@ static mw_result configure(struct mw_fullmac *f,const mw_u8 *mac)
+     r=num(f,"bus:txglom",0,0); if(r && (r!=MW_FIRMWARE || (int)f->fwer!=-23)) return r;
+     r=num(f,"sup_wpa",0,0); if(r && (r!=MW_FIRMWARE || (int)f->fwer!=-23)) return r;
+     TRY(num(f,"roam_off",0,1)); TRY(num(f,0,20,1)); TRY(num(f,0,86,0));
+-    TRY(control(f,2,1,tmp,4));
++    TRY(control(f,WLC_UP,1,tmp,4));
+     /* The Windows miniport applies its multicast list and packet filter. OEM allmulti is LE32. */
+     return checked_flag(f,"allmulti",1,4);
+ }
+ unsigned mw_fullmac_bytes(void) { return sizeof(struct mw_fullmac); }
+ unsigned mw_phase(const struct mw_fullmac *f) { return f?f->phase:MW_PHASE_DOWN; }
+ unsigned mw_start_step(const struct mw_fullmac *f,mw_u32 *status) { *status=f->fwer; return f->chip.step; }
++static void chip_state(struct mw_fullmac *f)
++{
++    static const unsigned from[]={2,3,0x1000eu,0x1001fu}; mw_u32 values=0,unread=0; mw_u8 v; unsigned i;
++    for(i=0;i<4;i++) { v=0; if(f->bus.io.direct(f->bus.io.context,i>1,0,from[i],&v)) unread|=1u<<i; values|=(mw_u32)v<<(8*i); }
++    f->cb.note(f->cb.context,MW_NOTE_CHIP,f->chip.step,values,unread);
++}
+ mw_result mw_start(struct mw_fullmac *f,const struct mw_transport *t,const struct mw_callbacks *cb,const struct mw_firmware *fw,const mw_u8 mac[6])
+ {
+     mw_result r; mw_u32 start; static const mw_u8 tmpl[]={0,0x90,0x4c,0x16,0x70,1};
+@@ -368,7 +380,7 @@ mw_result mw_start(struct mw_fullmac *f,const struct mw_transport *t,const struc
+     r=mw_chip_boot(&f->chip,t,fw); start=now(f); if(!r) f->chip.step=14;
+     while(!r && !f->ready) { r=poll(f); if(!r && !f->ready) { if(now(f)-start>=3000) r=MW_TIMEOUT; else t->delay_us(t->io.context,1000); } }
+     if(!r) { f->chip.step=15; r=configure(f,mac); }
+-    if(r) { if(r!=MW_OFFLINE) mw_chip_off(&f->chip,t); return fault(f,r); }
++    if(r) { if(r!=MW_OFFLINE) { if(cb->note) chip_state(f); mw_chip_off(&f->chip,t); } return fault(f,r); }
+     f->chip.step=16; f->phase=MW_PHASE_READY; return MW_OK;
+ }
+ void mw_stop(struct mw_fullmac *f,int surprise)
+@@ -379,11 +391,19 @@ void mw_stop(struct mw_fullmac *f,int surprise)
+     if(!surprise) mw_chip_off(&f->chip,&f->bus);
+     fill(f,0,sizeof(*f));
+ }
++/* wl_cfg80211_scan_abort(): a search on channel -1 ends the one under way. */
++static mw_result scan_abort(struct mw_fullmac *f,mw_result why)
++{
++    mw_u8 p[66]={0}; mw_result r;
++    if(!f->scanning) return MW_OK;
++    fill(p+36,255,6); p[42]=2; put32(p+44,1); fill(p+48,255,8); put32(p+56,10); put32(p+60,1); fill(p+64,255,2);
++    r=control(f,WLC_SCAN,1,p,sizeof(p)); scan_end(f,why); return r==MW_FIRMWARE?MW_OK:r;
++}
+ mw_result mw_service(struct mw_fullmac *f)
+ {
+     mw_result r; if(!usable(f)) return MW_OFFLINE;
+     r=poll(f); if(r) return fault(f,r);
+-    if(f->scanning && now(f)-f->scan_time>30000) scan_end(f,MW_TIMEOUT);
++    if(f->scanning && now(f)-f->scan_time>30000) { r=scan_abort(f,MW_TIMEOUT); if(r) return r; }
+     if(f->phase==MW_PHASE_ASSOCIATING && now(f)-f->join_time>20000) { (void)mw_disconnect(f); if(f->phase==MW_PHASE_ASSOCIATING) link(f,0,f->target,4,0); }
+     return MW_OK;
+ }
+@@ -531,12 +551,31 @@ mw_result mw_assoc_frames(struct mw_fullmac *f,mw_u8 *req,unsigned rc,unsigned *
+ { return association(f,req,rc,rn,resp,sc,sn,reassoc,1); }
+ mw_result mw_disconnect(struct mw_fullmac *f)
+ {
+-    mw_u8 scb[12]={0}; if(!usable(f)) return MW_OFFLINE; if(f->phase==MW_PHASE_READY) return MW_OK;
+-    put32(scb,3); copy(scb+4,unicast(f->bssid)?f->bssid:f->target,6);
+-    TRY(control(f,52,1,scb,sizeof(scb)));
++    mw_u8 scb[12]={0}; mw_u32 start; mw_result r; if(!usable(f)) return MW_OFFLINE; if(f->phase==MW_PHASE_READY) return MW_OK;
++    put32(scb,3); copy(scb+4,unicast(f->bssid)?f->bssid:f->target,6); f->leaving=1;
++    r=control(f,WLC_DISASSOC,1,scb,sizeof(scb)); start=now(f);
++    while(!r && f->leaving && now(f)-start<LINK_DOWN_MS) { r=poll(f); if(r) return fault(f,r); if(f->leaving) f->bus.delay_us(f->bus.io.context,1000); }
++    f->leaving=0; if(r && r!=MW_FIRMWARE) return r; /* refused: there is nothing to leave any more */
+     if(f->phase!=MW_PHASE_READY) link(f,0,scb+4,0,3);
+     return MW_OK;
+ }
++/* What cfg80211 and the stock driver do between two connections: end the search and the connection, then take back the four keys. */
++mw_result mw_idle(struct mw_fullmac *f)
++{
++    mw_u8 key[164]={0}; unsigned i; mw_result r;
++    if(!usable(f)) return MW_OFFLINE;
++    TRY(scan_abort(f,MW_OFFLINE)); TRY(mw_disconnect(f));
++    for(i=0;i<4 && f->keyed;i++) { put32(key,i); put32(key+116,2); r=var(f,"wsec_key",1,key,sizeof(key),0); if(r && r!=MW_FIRMWARE) return r; }
++    f->keyed=0; return MW_OK;
++}
++/* The stock driver switches the interface off and on again with these two before it becomes a router (wl_cfg80211_bcn_bringup_ap()). */
++mw_result mw_radio(struct mw_fullmac *f,int on)
++{
++    mw_u8 value[4]={0};
++    if(!usable(f)) return MW_OFFLINE;
++    if(!on) TRY(mw_idle(f));
++    return control(f,on?WLC_UP:WLC_DOWN,1,value,sizeof(value));
++}
+ mw_result mw_set_key(struct mw_fullmac *f,const struct mw_key *k)
+ {
+     mw_u8 key[164]={0}; mw_result r;
+@@ -548,7 +587,7 @@ mw_result mw_set_key(struct mw_fullmac *f,const struct mw_key *k)
+         if(k->tkip) copy(key+24,k->mic,16); /* the order the stock driver restores before it hands the key over */
+         if(k->has_pn) { put32(key+132,1); copy(key+140,k->receive_pn+2,4); copy(key+144,k->receive_pn,2); }
+     }
+-    r=var(f,"wsec_key",1,key,sizeof(key),0);
++    f->keyed=1; r=var(f,"wsec_key",1,key,sizeof(key),0);
+     { volatile mw_u8 *p=key; unsigned i; for(i=0;i<sizeof(key);i++) p[i]=0; }
+     fill(f->work,0,180); fill(f->txbuf,0,220); fill(f->control,0,f->length); return r;
+ }
+diff --git a/wifi/fullmac.h b/wifi/fullmac.h
+index f063a0c..be0db3f 100644
+--- a/wifi/fullmac.h
++++ b/wifi/fullmac.h
+@@ -46,6 +46,9 @@ struct mw_callbacks {
+ };
+ #define MW_NOTE_REFUSED 15u
+ #define MW_NOTE_EVENT 16u
++/* A start that failed: its step; the registers CCCR 2 and 3 (functions asked for, functions ready), CHIPCLKCSR and SLEEPCSR, one byte each;
++   a bit for each of the four that could not be read. */
++#define MW_NOTE_CHIP 21u
+ struct mw_transport {
+     struct mw_io io;
+     /* Own exactly the selected function's IOEx bit and wait for its IORx transition. */
+@@ -74,7 +77,12 @@ mw_result mw_assoc_ies(struct mw_fullmac *, mw_u8 *request, unsigned request_cap
+    MAC management header excluded. A missing firmware body yields zero output bytes. */
+ mw_result mw_assoc_frames(struct mw_fullmac *, mw_u8 *request, unsigned request_capacity, unsigned *request_size,
+                           mw_u8 *response, unsigned response_capacity, unsigned *response_size, unsigned *reassociation);
++/* Also waits until the firmware has said that the link is down, so that this does not meet the next connection. */
+ mw_result mw_disconnect(struct mw_fullmac *);
++/* As after mw_start(), without a new start: no search, no network, no keys. */
++mw_result mw_idle(struct mw_fullmac *);
++/* The radio off (after mw_idle()) or on again while the firmware goes on running. */
++mw_result mw_radio(struct mw_fullmac *, int on);
+ mw_result mw_set_key(struct mw_fullmac *, const struct mw_key *);
+ mw_result mw_set_port(struct mw_fullmac *, int authorized);
+ mw_result mw_send_ethernet(struct mw_fullmac *, const mw_u8 *ethernet, unsigned size);
+diff --git a/wifi/model.py b/wifi/model.py
+index cc28e1d..59f35f4 100644
+--- a/wifi/model.py
++++ b/wifi/model.py
+@@ -83,6 +83,11 @@ class Card:
+         self.joins=[]; self.notes=[]; self.mics=[]; self.wsec=None
+         self.ioctl_version=2; self.valid_channels=[1,6,11,36,44,149,6]
+         self.version_reply=None; self.valid_reply=None; self.refused_cmd=None; self.scan_requests=[]; self.passive_scan=1
++        # The chip sleeps when function 1 is taken back without a clock request (on the board it never got ready again after that).
++        # asleep: how many requests to wake up it lets pass, None while it is awake.
++        self.asleep=None; self.asked=set(); self.clocked=False
++        self.up=False; self.searching=False; self.aborts=0; self.held={}
++        self.hangs_up=0; self.due=None      # ms from the end of a connection to the notice of it; None: no notice
+         self.ready_ver=4; self.keybytes=bytes(range(16)); self.pn=bytes(range(6)); self.assoc_request=RSN; self.assoc_response=bytes.fromhex('01028284')
+     def enqueue(self,chan,payload):
+         self.queue.append(header(chan,payload,self.seq,(self.txseq+16)&255)); self.seq=(self.seq+1)&255
+@@ -94,8 +99,18 @@ class Card:
+             if write:
+                 # The only F0 write is the F2 I/O abort: CCCR 6 with ASx=2, never RES (bit 3, card reset).
+                 assert addr==6 and p[0]==2; self.buslog.append('abort'); return 0
+-            p[0]=self.cis[addr]; return 0
++            functions={2:self.asked,3:self.enabled}.get(addr); p[0]=self.cis[addr] if functions is None else sum(1<<n for n in functions); return 0
++        if fn==1 and self.asleep is not None:
++            # Until function 1 is ready only the two registers that wake the chip are used.
++            assert 1 in self.asked and addr in (0x1001f,0x1000e)
++            if write and addr==0x1000e: self.clocked=bool(p[0]&0x1b)
++            if write and addr==0x1001f and p[0]&1:
++                self.asleep-=1
++                if self.asleep<0: self.f1[0x1001f]=3
++            if not write: p[0]=self.f1.get(addr,0) if self.asleep<0 else 0
++            return 0
+         assert fn==1 and fn in self.enabled
++        if write and addr==0x1000e: self.clocked=bool(p[0]&0x1b)
+         if addr in (0x1001f,0x10008,0x10009,0x1001d):
+             self.startup.append(('write' if write else 'read',addr,p[0] if write else self.f1.get(addr,0)))
+         if (addr,write)==self.fail_f1: return -1
+@@ -178,20 +193,29 @@ class Card:
+     def enable(self,_,fn,on):
+         self.startup.append(('enable',fn,on))
+         if on:
++            self.asked.add(fn)
++            if fn==1 and self.asleep is not None:
++                if self.asleep>=0 or not self.clocked: return -8
++                self.asleep=None
+             self.enabled.add(fn)
+             if fn==2:
+                 assert self.reg[self.SD+0x48]==4<<16
+                 self.reg[self.SD+0x20]=0x80; self.reg[self.SD+0x4c]=(self.ready_ver<<16)|8
+-        else: self.enabled.discard(fn)
++        else:
++            self.enabled.discard(fn); self.asked.discard(fn)
++            if fn==1 and not self.clocked: self.asleep=10**6
+         return 0
+     def control(self,data):
+-        cmd,length,flags,st=struct.unpack_from('<4I',data); payload=data[16:]; name=''; answer=b''
++        cmd,length,flags,st=struct.unpack_from('<4I',data); payload=data[16:]; name=''; answer=b''; later=[]
+         assert len(payload)==min(length,1502) and st==0 and not flags&0xf000
+         if cmd in (262,263):
+             name,info=payload.split(b'\x00',1); name=name.decode(); self.commands.append((name,cmd))
+             if cmd==263 and self.refused_flag==name:
+                 self.enqueue(0,struct.pack('<4I',cmd,0,flags|1,(-23)&0xffffffff))
+                 return
++            if cmd==263 and not self.up and name in ('escan','join','wsec_key'): # BCME_NOTUP
++                self.enqueue(0,struct.pack('<4I',cmd,0,flags|1,(-4)&0xffffffff))
++                return
+             if cmd==263:
+                 # The stock driver never writes these two, and a value of one byte is too short for the real firmware.
+                 assert name not in ('wsec_restrict','rx_unencrypted_eapol')
+@@ -215,8 +239,9 @@ class Card:
+                     if nssid:
+                         n=struct.unpack_from('<I',info,offset)[0]; assert 0<n<=32
+                         ssid=info[offset+4:offset+4+n]; assert not any(info[offset+4+n:])
++                    self.searching=True
+                     self.scan_requests.append({'sync_id':self.scanid,'chanspecs':chanspecs,'ssid':ssid,'bytes':info,'passive_scan':self.passive_scan})
+-                if name=='wsec_key': self.keys.append(info)
++                if name=='wsec_key': self.keys.append(info); self.key(info)
+             else:
+                 if name in self.flags:
+                     answer=self.flags[name]
+@@ -232,6 +257,20 @@ class Card:
+             if cmd==self.refused_cmd:
+                 self.enqueue(0,struct.pack('<4I',cmd,0,flags|1,(-23)&0xffffffff))
+                 return
++            if cmd in (26,50,52) and not self.up:
++                self.enqueue(0,struct.pack('<4I',cmd,0,flags|1,(-4)&0xffffffff))
++                return
++            if cmd in (2,3):
++                assert flags&2 and len(payload)==4 and (cmd==2 or not self.searching and not self.held); self.up=cmd==2
++            if cmd==50:
++                # wl_cfg80211_scan_abort(): one channel, number -1
++                assert flags&2 and payload==bytes(36)+bytes([255])*6+bytes([2,0])+struct.pack('<IiiII',1,-1,-1,10,1)+bytes([255,255])
++                self.aborts+=1
++                if self.searching: later.append(lambda: self.scan_complete(status=4))
++            if cmd==52:
++                assert flags&2 and len(payload)==12 and struct.unpack_from('<I',payload)[0]==3 and payload[4:10]==AP and not any(payload[10:])
++                if self.hangs_up is not None: self.due=self.ms+self.hangs_up
++                if self.hangs_up==0: later.append(lambda: self.waited(0))
+             if cmd==1:
+                 assert not flags&2 and payload==bytes(4)
+                 answer=self.version_reply if self.version_reply is not None else struct.pack('<I',self.ioctl_version)
+@@ -244,6 +283,18 @@ class Card:
+             if cmd==26: self.joined(payload)
+         if not self.drop:
+             self.enqueue(0,struct.pack('<4I',cmd,len(answer),flags,0)+answer)
++            for tell in later: tell()
++    def waited(self,us):
++        self.ms+=(us+999)//1000
++        if self.due is not None and self.ms>=self.due: self.due=None; self.notify(16,flags=0,reason=3)
++    def key(self,info):
++        # Which keys the firmware holds. Without an address and with an index a key is for everybody.
++        index,algo,flags=struct.unpack_from('<I',info)[0],struct.unpack_from('<I',info,112)[0],struct.unpack_from('<I',info,116)[0]
++        slot='pair' if any(info[156:162]) else index
++        if algo: self.held[slot]=algo
++        else:
++            assert flags==2 or slot=='pair' or not any(info[8:40]); self.held.pop(slot,None)
++            if slot==0: self.held.pop('pair',None)
+     def joined(self,p,dwell=None):
+         # p: the parameters of command 26. dwell: what the variable "join" has in front of the address (wlioctl.h wl_extjoin_params).
+         n,count=struct.unpack_from('<I',p)[0],struct.unpack_from('<I',p,44)[0]
+@@ -267,9 +318,10 @@ class Card:
+         struct.pack_into('<H',body,116,128); struct.pack_into('<I',body,120,len(ies))
+         sync=self.scanid if sync_id is None else sync_id
+         self.notify(69,8,body=struct.pack('<IIHH',12+len(body)+len(ies),1,sync,1)+body+ies)
+-    def scan_complete(self,sync_id=None):
++    def scan_complete(self,sync_id=None,status=0):
+         sync=self.scanid if sync_id is None else sync_id
+-        self.notify(69,0,body=struct.pack('<IIHH',12,1,sync,0))
++        if sync==self.scanid: self.searching=False
++        self.notify(69,status,body=struct.pack('<IIHH',12,1,sync,0))
+     def scan_report(self):
+         self.scan_bss(); self.scan_complete()
+     def cb_bss(self,_,p):
+@@ -280,7 +332,7 @@ class Card:
+             except BaseException as e: self.error=e; return fail
+         return invoke
+     def interfaces(self):
+-        self.bus=Bus(Io(None,CMD52(self.guard(self.direct,-1)),CMD53(self.guard(self.extended,-1))),Enable(self.guard(self.enable,-1)),Delay(lambda _,us:setattr(self,'ms',self.ms+max(1,(us+999)//1000))),Now(lambda _:self.ms))
++        self.bus=Bus(Io(None,CMD52(self.guard(self.direct,-1)),CMD53(self.guard(self.extended,-1))),Enable(self.guard(self.enable,-1)),Delay(lambda _,us:self.waited(max(1,us))),Now(lambda _:self.ms))
+         self.cb=Callbacks(None,OnBss(self.cb_bss),OnScan(lambda _,r:self.scans.append(r)),OnLink(lambda _,up,p,st,reason:self.links.append((up,bytes(p[:6]),st,reason))),OnEth(lambda _,p,n:self.received.append(C.string_at(p,n))),OnFault(lambda _,r,st:self.faults.append((r,st))),OnNote(lambda _,*note:self.notes.append(note)),OnMic(lambda _,everybody:self.mics.append(everybody)))
+         return self.bus,self.cb
+ 
+@@ -299,15 +351,15 @@ def test_sdio_startup(boot,stop,ctx):
+         if rev<15: expected.append(('write',wm,8))
+         boot(card,0); assert card.startup==expected, (rev,card.startup,expected)
+         profiles.append(dict(synthetic_bus_core_revision=rev,initial_sleepcsr=kso,trace=list(card.startup)))
+-        stop(ctx,0); assert not card.enabled
++        stop(ctx,0); assert card.enabled=={1}
+     for rev,addr,write in [(12,sleep,0),(12,sleep,1),(14,wm,1),(15,wm,1),(15,dev,0),(15,dev,1),(15,mes,1)]:
+         card=Card(rev); card.fail_f1=(addr,write); boot(card,-1,13 if rev==14 else 7) # the SDIO core, or after F2
+-        assert not card.commands and not card.enabled and card.faults[-1][0]==-1
++        assert not card.commands and card.enabled=={1} and card.faults[-1][0]==-1
+         assert (('enable',2,1) in card.startup)==(rev==14)
+     card=Card(11)
+     for i,w in enumerate([0x829<<8|1,15<<24|0x4001,3,card.SD|5,0x181020c5,15]):
+         card.reg[card.EROM+4*(15+i)]=w
+-    boot(card,-4,6); assert not card.enabled and not card.commands
++    boot(card,-4,6); assert card.enabled=={1} and not card.commands
+     return dict(profiles=profiles,injected_register_failures=7,duplicate_sdio_core_rejected=True)
+ 
+ 
+@@ -339,7 +391,9 @@ def test_ready(lib):
+     st,timeout=run(at=3000,extra=0x80); assert st==-8 and timeout['ms']==3000 and timeout['writes']==[0x46,0xc2]
+     st,one=run(ready=0x44,step=16); assert st==-8 and one['ready_reads']==188 and one['ioex']==0x42
+     st,stalled=run(ready=0,step=0); assert st==-8 and stalled['ready_reads']==3000 and stalled['ioex']==0x42
+-    st,f1=run(fn=1,initial=0x40,at=200,ready=2); assert st==-8 and f1['ms']==200 and f1['ioex']==0x40
++    st,f1=run(fn=1,initial=0x40,at=1000,ready=2); assert st==-8 and f1['ms']==1000 and f1['writes']==[0x42] # stays asked for
++    st,slow_f1=run(fn=1,initial=0x40,at=999,ready=2); assert st==0 and slow_f1['ms']==999
++    st,long_f1=run(fn=1,initial=0x40,at=5000,ready=2,step=16); assert st==-8 and long_f1['ms']==1008 and long_f1['ready_reads']==63
+     st,off=run(on=0,initial=0xc6,ready=0xc2); assert st==0 and off['writes']==[0xc2]
+     st,already=run(initial=0x46); assert st==0 and not already['writes'] and already['ready_reads']==1
+     st,read_error=run(fault=(2,0,1,-1)); assert st==-1 and read_error['calls']==[(2,0)]
+@@ -352,6 +406,84 @@ def test_ready(lib):
+                 incomplete_f1_enable_timeout_ms=f1['ms'],read_write_ready_errors_and_removal_checked=True)
+ 
+ 
++def test_running_on(lib,ctx,boot,stop,service):
++    """Windows' resets, the radio switch and the end of a connection, all without a new start of the firmware."""
++    idle=typed(lib,'idle',I,V); radio=typed(lib,'radio',I,V,I); phase=typed(lib,'phase',U,V); scan=typed(lib,'scan',I,V,C.POINTER(Ssid))
++    join=typed(lib,'join',I,V,C.POINTER(Join)); setkey=typed(lib,'set_key',I,V,C.POINTER(Key)); port=typed(lib,'set_port',I,V,I)
++    disconnect=typed(lib,'disconnect',I,V); name=Ssid(len(SSID)); name.bytes[:len(SSID)]=SSID; to=C.byref(Join(name,array(AP),1,None,0,6))
++    cases=[]
++    def connected(card):
++        assert join(ctx,to)==0; card.notify(0); assert service(ctx)==0 and phase(ctx)==3
++        for pairwise in (1,0): assert setkey(ctx,C.byref(Key(0 if pairwise else 1,pairwise,0,array(AP if pairwise else bytes(6)),array(card.keybytes),array(card.pn),1)))==0
++        assert port(ctx,1)==0 and set(card.held)=={'pair',1}
++    def searched(card):
++        seen=len(card.bss); ended=len(card.scans); assert scan(ctx,None)==0
++        card.scan_report(); assert service(ctx)==0 and card.scans[ended:]==[0] and len(card.bss)==seen+1
++    card=Card(); boot(card,0); starts=lambda: sum(line==('enable',2,1) for line in card.startup)
++    # Nothing to end: nothing is asked of the firmware.
++    said=len(card.commands); assert idle(ctx)==0 and len(card.commands)==said
++    cases.append('nothing under way: no command')
++    for hangs_up in (0,120,None):
++        card.hangs_up=hangs_up; connected(card); before=len(card.commands),len(card.links),card.ms
++        assert idle(ctx)==0 and phase(ctx)==1 and not card.held and card.links[before[1]:]==[(0,AP,0,3)]
++        assert card.commands[before[0]:]==[(52,2)]+[('wsec_key',263)]*4 and 0<=card.ms-before[2]-(500 if hangs_up is None else hangs_up)<30
++        assert idle(ctx)==0 and len(card.commands)==before[0]+5
++        searched(card)
++    cases.append('a connection: its end is awaited, at most 500 ms; the four keys are taken back once')
++    # The notice of the old connection comes 300 ms late; the next attempt must not take it for its own.
++    card.hangs_up=300; connected(card); began=card.ms; assert disconnect(ctx)==0 and 300<=card.ms-began<330 and card.due is None
++    links=len(card.links); assert join(ctx,to)==0 and service(ctx)==0 and phase(ctx)==2 and len(card.links)==links
++    card.notify(0); assert service(ctx)==0 and phase(ctx)==3 and card.links[-1]==(1,AP,0,0); assert disconnect(ctx)==0
++    cases.append('a late notice of the old connection does not end the next one')
++    card.hangs_up=0
++    # A search is ended; what the firmware still says about it is not taken for the next one.
++    old=card.scanid; assert scan(ctx,None)==0 and idle(ctx)==0 and card.aborts==1 and card.scans[-1]==-9
++    assert scan(ctx,None)==0; ended=len(card.scans); card.scan_complete(sync_id=card.scanid-1,status=4); assert service(ctx)==0 and len(card.scans)==ended
++    card.scan_report(); assert service(ctx)==0 and card.scans[ended:]==[0]
++    assert scan(ctx,None)==0; card.ms+=31000; assert service(ctx)==0 and card.scans[-1]==-8 and card.aborts==2 and not card.searching
++    cases.append('a search, by request or after 30 s: ended in the firmware too; its last word is not taken for the next search')
++    # The switch.
++    for state in ('nothing','search','connection'):
++        if state=='search': assert scan(ctx,None)==0
++        if state=='connection': connected(card)
++        assert radio(ctx,0)==0 and not card.up and not card.held and not card.searching and phase(ctx)==1 and card.commands[-1]==(3,2)
++        assert idle(ctx)==0 and card.commands[-1]==(3,2)              # a reset while the radio is off
++        assert scan(ctx,None)==-10 and join(ctx,to)==-10 and phase(ctx)==1
++        assert radio(ctx,1)==0 and card.up and card.commands[-1]==(2,2); searched(card)
++    connected(card); assert disconnect(ctx)==0
++    cases.append('radio off with nothing, a search or a connection under way, and on again: searches and connects as before')
++    assert starts()==1 and card.enabled=={1,2} and not card.faults and not card.error,card.error
++    # What the firmware refuses is over anyway, only the switch itself has to be obeyed.
++    connected(card); card.refused_cmd=52; assert idle(ctx)==0 and phase(ctx)==1 and card.links[-1]==(0,AP,0,3)
++    assert scan(ctx,None)==0; card.refused_cmd=50; assert idle(ctx)==0; card.searching=False
++    connected(card); card.refused_cmd=None; card.refused_flag='wsec_key'; assert idle(ctx)==0; card.refused_flag=None; card.held.clear()
++    for command,on in ((3,0),(2,1)):
++        card.refused_cmd=command; assert radio(ctx,on)==-10 and card.notes[-1]==(15,command,0,(-23)&0xffffffff)
++    card.refused_cmd=None; assert not card.faults
++    cases.append('refused: the end of a search, of a connection or of a key is no fault; a refused switch is reported')
++    connected(card); card.drop=True; assert idle(ctx)==-8 and phase(ctx)==4 and card.faults[-1][0]==-8 and idle(ctx)==-9 and radio(ctx,1)==-9
++    stop(ctx,0); assert card.enabled=={1} and not card.error,card.error
++    cases.append('no answer: a fault, as with every command')
++    return cases
++
++
++def test_sleeping_chip(lib,ctx,boot,stop,service):
++    """What the board did: function 1 taken back without a clock request never got ready again."""
++    card=Card(); boot(card,0); stop(ctx,0)
++    assert card.enabled==card.asked=={1} and card.clocked and card.asleep is None        # so a stopped chip stays awake
++    told=[]
++    for sleeps in (0,2,19,10**6):
++        card=Card(); card.asleep=sleeps; wakes=sleeps<20
++        boot(card,0 if wakes else -8,16 if wakes else 3)
++        assert (card.asleep is None)==wakes and card.startup.count(('enable',1,1))==2 and not card.error,card.error
++        told.append(card.notes)
++    # A failed start leaves the four registers in the record: asked for F1, no function ready, nothing in the clock and sleep registers.
++    assert not any(note[0]==21 for notes in told[:-1] for note in notes) and [n for n in told[-1] if n[0]==21]==[(21,3,0x00000002,0)]
++    card=Card(); card.fail_f1=(0x1000e,1); boot(card,-1,4); note=card.notes[-1]
++    assert note[:2]==(21,4) and note[2]&0xffff==0x0202 and note[3]==0 and card.enabled=={1}
++    return dict(stopped_chip='function 1 on, slow clock asked for',wakes_after=[0,2,19],never='step 3, -8, with CCCR 2 and 3, CHIPCLKCSR and SLEEPCSR in the record')
++
++
+ def test_rx_recovery(lib,ctx,boot,stop,service):
+     phase=typed(lib,'phase',U,V); join=typed(lib,'join',I,V,C.POINTER(Join)); scan=typed(lib,'scan',I,V,C.POINTER(Ssid))
+     def data(p): return bytes.fromhex('20000000')+p
+@@ -392,11 +524,11 @@ def test_rx_recovery(lib,ctx,boot,stop,service):
+     for _ in range(8):
+         bad=bytearray(header(2,data(ordinary()),limit=limit())); bad[3]^=1; raw(card,bad)
+     assert service(ctx)==-2 and phase(ctx)==4 and card.faults[-1][0]==-2 and card.terminated==9
+-    stop(ctx,0); assert not card.enabled
++    stop(ctx,0); assert card.enabled=={1}
+     cases.append('eight consecutive unreadable headers: seven terminated, then the adapter fails')
+     card=associated(); card.notify(41,1)
+     assert service(ctx)==-10 and phase(ctx)==4 and card.faults[-1]==(-10,1) and card.links[-1][0]==0
+-    stop(ctx,0); assert not card.enabled
++    stop(ctx,0); assert card.enabled=={1}
+     cases.append('PSM watchdog event still stops the adapter')
+     if card.error: raise card.error
+     return cases
+@@ -459,13 +591,13 @@ def test_rx_io_errors(lib,ctx,boot,stop,service):
+     assert step(card)==(0,renak)
+     card.ms=card.nak_ms+999; assert service(ctx)==0 and phase(ctx)==3
+     card.ms=card.nak_ms+1000; assert service(ctx)==-8 and phase(ctx)==4 and card.faults[-1][0]==-8
+-    stop(ctx,0); assert not card.enabled
++    stop(ctx,0); assert card.enabled=={1}
+     cases.append('no NAKHANDLED: still waiting at 999 ms, at 1000 ms the adapter fails with a timeout')
+     # Eight read errors in a row: seven recoveries, then the I/O error stops the adapter.
+     card=associated(); card.enqueue(2,data(eth(10))); card.fail_f2.extend([(head(2),True,-1)]*8)
+     assert [service(ctx) for _ in range(8)]==[0]*7+[-1] and card.buslog.count('nak')==7 and card.buslog.count('abort')==7
+     assert phase(ctx)==4 and card.faults[-1][0]==-1
+-    stop(ctx,0); assert not card.enabled
++    stop(ctx,0); assert card.enabled=={1}
+     cases.append('eight consecutive F2 read errors: seven aborted and asked for again, then the adapter fails with the I/O error')
+     # A removed device is not recovered.
+     card=associated(); card.enqueue(2,data(eth(11))); card.fail_f2.append((head(2),False,-9))
+@@ -533,7 +665,7 @@ def test_tx_io_errors(lib,ctx,boot,stop,service):
+     card=associated(); card.fail_tx.extend([(chan(2),False,-1)]*8)
+     assert [send(8) for _ in range(7)]==[-1]*7 and phase(ctx)==3 and card.buslog.count('abort')==7
+     assert attempt(card,lambda: send(8))==(-1,['write error'],0) and phase(ctx)==4 and card.faults[-1][0]==-1
+-    stop(ctx,0); assert not card.enabled
++    stop(ctx,0); assert card.enabled=={1}
+     cases.append('eight consecutive F2 write errors: seven aborted and terminated, then the adapter fails with the I/O error')
+     # A removed device is not recovered.
+     card=associated(); card.fail_tx.append((chan(2),False,-9))
+@@ -753,12 +885,12 @@ def run():
+         card.notify(12,reason=8); assert service(ctx)==0 and card.links[-1]==(0,AP,0,8)
+         assert scan(ctx,None)==0; card.ms+=31000; assert service(ctx)==0 and card.scans[-1]==-8
+         card.drop=True; assert scan(ctx,None)==-8 and phase(ctx)==4 and card.faults[-1][0]==-8
+-        stop(ctx,0); assert not card.enabled and phase(ctx)==0
+-        bad=Card(); bad.cis[0x1002]=0xdf; boot(bad,-4,2); assert not bad.enabled
+-        bad=Card(); bad.ready_ver=3; boot(bad,-6,14); assert not bad.enabled
+-        bad=Card(); bad.corrupt=True; boot(bad,-4,10); assert not bad.enabled
+-        bad=Card(); bad.short_flag='allmulti'; boot(bad,-2,15); assert not bad.enabled
+-        bad=Card(); bad.bad_flag='allmulti'; boot(bad,-4,15); assert not bad.enabled
++        stop(ctx,0); assert card.enabled=={1} and phase(ctx)==0
++        bad=Card(); bad.cis[0x1002]=0xdf; boot(bad,-4,2); assert bad.enabled=={1}
++        bad=Card(); bad.ready_ver=3; boot(bad,-6,14); assert bad.enabled=={1}
++        bad=Card(); bad.corrupt=True; boot(bad,-4,10); assert bad.enabled=={1}
++        bad=Card(); bad.short_flag='allmulti'; boot(bad,-2,15); assert bad.enabled=={1}
++        bad=Card(); bad.bad_flag='allmulti'; boot(bad,-4,15); assert bad.enabled=={1}
+         bad=Card(); boot(bad,0); j.security=1; refused=(-23)&0xffffffff
+         for setting,value in (('refused_flag','wpaie'),('refused_cmd',22),('refused_cmd',134),('refused_flag','wpa_auth')):
+             setattr(bad,setting,value)
+@@ -766,11 +898,12 @@ def run():
+             named=(263,int.from_bytes(value[:4].encode(),'big')) if setting=='refused_flag' else (value,0)
+             assert bad.notes[-1]==(15,*named,refused); setattr(bad,setting,None)
+         if bad.error: raise bad.error
+-        stop(ctx,0); assert not bad.enabled
++        stop(ctx,0); assert bad.enabled=={1}
+         bad=Card(); boot(bad,0); count=bad.d52+bad.d53; stop(ctx,1); assert count==bad.d52+bad.d53 and phase(ctx)==0
+         if card.error: raise card.error
+         startup_results=test_sdio_startup(boot,stop,ctx); ready_results=test_ready(lib)
+         band_results=test_scan_bands(lib,ctx,boot,stop,service); join_results=test_join(lib,ctx,boot,stop,service)
++        running_results=test_running_on(lib,ctx,boot,stop,service); sleep_results=test_sleeping_chip(lib,ctx,boot,stop,service)
+         recovery_results=test_rx_recovery(lib,ctx,boot,stop,service)
+         io_error_results=test_rx_io_errors(lib,ctx,boot,stop,service)
+         tx_error_results=test_tx_io_errors(lib,ctx,boot,stop,service)
+@@ -784,7 +917,7 @@ def run():
+                 matching_arm=digest
+         return {'mode':'host C through ctypes with synthetic SDIO card, firmware replies and Windows endpoint callbacks',
+                 'portable_sources_sha256':sources,'matching_arm_library_sha256':matching_arm,'model_script_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+-                'sdio_startup_regression':startup_results,'cccr_ready_regression':ready_results,'scan_band_regression':band_results,'join_regression':join_results,'rx_recovery_regression':recovery_results,'rx_io_error_regression':io_error_results,'tx_io_error_regression':tx_error_results,
++                'sdio_startup_regression':startup_results,'cccr_ready_regression':ready_results,'scan_band_regression':band_results,'join_regression':join_results,'running_on_regression':running_results,'sleeping_chip_regression':sleep_results,'rx_recovery_regression':recovery_results,'rx_io_error_regression':io_error_results,'tx_io_error_regression':tx_error_results,
+                 'real_device_or_windows_execution':False,'firmware_sha256':hashlib.sha256(code).hexdigest(),'firmware_bytes_written_and_read_back':len(code),
+                 'synthetic_unit_nvram_bytes_read_back':len(patched),'model_cmd52':card.d52,'model_cmd53':card.d53,
+                 'checks':['CIS inherited and mismatch','EROM, CR4, bank-sized TCM, original firmware and calibration exact readback','corrupt firmware readback rejected',
+diff --git a/wifi/wire.c b/wifi/wire.c
+index db0dc66..7a91582 100644
+--- a/wifi/wire.c
++++ b/wifi/wire.c
+@@ -6,10 +6,10 @@ static unsigned minimum(unsigned a, unsigned b) { return a < b ? a : b; }
+ mw_result mw_cccr_enable(const struct mw_io *io, unsigned function, int enabled,
+                          mw_u32 (*now_ms)(void *), void (*delay_us)(void *,unsigned))
+ {
+-    unsigned tries; int f2_start=function==2 && enabled;
++    unsigned tries, limit=function==2 && enabled?3000u:1000u;
+     mw_u8 bit, mask, value; mw_result r; mw_u32 start;
+     if (!io || !io->direct || !now_ms || !delay_us || (function!=1 && function!=2)) return MW_RANGE;
+-    bit=(mw_u8)(1u<<function); mask=f2_start?0x06u:bit;
++    bit=(mw_u8)(1u<<function); mask=limit==3000u?0x06u:bit;
+     r=io->direct(io->context,0,0,2,&value); if (r) return r;
+     if (!!(value&bit)!=!!enabled) {
+         value=(mw_u8)(enabled?value|bit:value&~bit);
+@@ -17,9 +17,8 @@ mw_result mw_cccr_enable(const struct mw_io *io, unsigned function, int enabled,
+     }
+     if (!r) {
+         start=now_ms(io->context);
+-        /* Mocha DHD allows three seconds for F1+F2 ready, not for a firmware mailbox reply. */
+-        for (tries=0; tries<(f2_start?3000u:200u); ++tries) {
+-            if (f2_start && (mw_u32)(now_ms(io->context)-start)>=3000u) break;
++        /* Mocha DHD allows three seconds for F1+F2 ready, not for a firmware mailbox reply; Linux allows F1 one second. */
++        for (tries=0; tries<limit && (mw_u32)(now_ms(io->context)-start)<limit; ++tries) {
+             r=io->direct(io->context,0,0,3,&value);
+             if (r) break;
+             if ((value&mask)==(enabled?mask:0)) return MW_OK;
+@@ -28,8 +27,9 @@ mw_result mw_cccr_enable(const struct mw_io *io, unsigned function, int enabled,
+         if (!r) r=MW_TIMEOUT;
+     }
+     /* A failed enable can still leave IOEx set before IORx ever asserts. Reread to
+-       preserve sibling bits; do not access a known removed card or hide the original error. */
+-    if (enabled && r!=MW_OFFLINE && !io->direct(io->context,0,0,2,&value) && (value&bit)) {
++       preserve sibling bits; do not access a known removed card or hide the original error.
++       Function 1 stays asked for: the stock driver never takes that back. */
++    if (enabled && function==2 && r!=MW_OFFLINE && !io->direct(io->context,0,0,2,&value) && (value&bit)) {
+         value=(mw_u8)(value&~bit); (void)io->direct(io->context,0,1,2,&value);
+     }
+     return r;
+diff --git a/wifi-ndis/adapter.c b/wifi-ndis/adapter.c
+index 538e79a..2f7d398 100644
+--- a/wifi-ndis/adapter.c
++++ b/wifi-ndis/adapter.c
+@@ -119,6 +119,27 @@ NDIS_STATUS StaPower(STA *s, BOOLEAN on)
+  }
+  return s->radioStatus;
+ }
++/* Windows resets the adapter before every connection, and the user switches the radio. For both the firmware goes on running: on the
++   board the chip did not start again after it had been stopped for them. Only a chip that does not do as it is told is stopped. */
++static BOOLEAN obeyed(STA *s, mw_result result)
++{
++ if (result == MW_OK) return TRUE;
++ StaTrail(TRAIL_FAULT, (ULONG)result, (ULONG)s->bus.lastStatus, s->bus.lastCommand);
++ StaPower(s, FALSE);
++ return FALSE;
++}
++void StaIdle(STA *s, ULONG reason)
++{
++ StaStopOps(s, reason);
++ if (s->hw) obeyed(s, mw_idle(s->fm));
++}
++NDIS_STATUS StaSwitch(STA *s, BOOLEAN on)
++{
++ s->restarts = 0;
++ if (!on) StaStopOps(s, DOT11_ASSOC_STATUS_RADIO_OFF);
++ if (s->hw && obeyed(s, mw_radio(s->fm, on))) return NDIS_STATUS_SUCCESS;
++ return StaPower(s, on && s->power == NdisDeviceStateD0);
++}
+ static void STACallComplete(STA *s,PNET_BUFFER_LIST n,NDIS_STATUS st,ULONG flags){NET_BUFFER_LIST_STATUS(n)=st;NdisMSendNetBufferListsComplete(s->handle,n,flags);}
+ /* The router sends the last but one message of the handshake, Windows answers it and hands out the keys, and either can come
+    first. The answer has to leave in the clear, so a key waits for it and then a moment more, while the chip sends it (the stock
+diff --git a/wifi-ndis/oids.c b/wifi-ndis/oids.c
+index 9660321..673ce71 100644
+--- a/wifi-ndis/oids.c
++++ b/wifi-ndis/oids.c
+@@ -1,5 +1,5 @@
+ #include "sta.h"
+-#define OID_LIST(X)  X(GEN_SUPPORTED_LIST) X(GEN_HARDWARE_STATUS) X(GEN_MEDIA_SUPPORTED) X(GEN_MEDIA_IN_USE) X(GEN_MAXIMUM_LOOKAHEAD) X(GEN_MAXIMUM_FRAME_SIZE) X(GEN_LINK_SPEED) X(GEN_TRANSMIT_BUFFER_SPACE) X(GEN_RECEIVE_BUFFER_SPACE) X(GEN_TRANSMIT_BLOCK_SIZE) X(GEN_RECEIVE_BLOCK_SIZE) X(GEN_VENDOR_ID) X(GEN_VENDOR_DESCRIPTION) X(GEN_VENDOR_DRIVER_VERSION) X(GEN_CURRENT_PACKET_FILTER) X(GEN_CURRENT_LOOKAHEAD) X(GEN_DRIVER_VERSION) X(GEN_MAXIMUM_TOTAL_SIZE) X(GEN_MAC_OPTIONS) X(GEN_MEDIA_CONNECT_STATUS) X(GEN_MAXIMUM_SEND_PACKETS) X(GEN_PHYSICAL_MEDIUM) X(GEN_LINK_PARAMETERS) X(GEN_INTERRUPT_MODERATION) X(GEN_STATISTICS) X(GEN_XMIT_OK) X(GEN_RCV_OK) X(GEN_XMIT_ERROR) X(GEN_RCV_ERROR) X(GEN_RCV_NO_BUFFER) X(PNP_SET_POWER) X(PNP_QUERY_POWER)  X(DOT11_MPDU_MAX_LENGTH) X(DOT11_OPERATION_MODE_CAPABILITY) X(DOT11_CURRENT_OPERATION_MODE) X(DOT11_CURRENT_PACKET_FILTER) X(DOT11_SCAN_REQUEST) X(DOT11_RESET_REQUEST) X(DOT11_NIC_POWER_STATE) X(DOT11_CURRENT_PHY_TYPE) X(DOT11_OPERATIONAL_RATE_SET) X(DOT11_SUPPORTED_PHY_TYPES) X(DOT11_SUPPORTED_DATA_RATES_VALUE) X(DOT11_CURRENT_CHANNEL) X(DOT11_CURRENT_FREQUENCY) X(DOT11_PERMANENT_ADDRESS) X(DOT11_CURRENT_ADDRESS) X(DOT11_MAC_ADDRESS) X(DOT11_MULTICAST_LIST) X(DOT11_MAXIMUM_LIST_SIZE)  X(DOT11_AUTO_CONFIG_ENABLED) X(DOT11_ENUM_BSS_LIST) X(DOT11_FLUSH_BSS_LIST) X(DOT11_POWER_MGMT_REQUEST) X(DOT11_DESIRED_SSID_LIST) X(DOT11_EXCLUDED_MAC_ADDRESS_LIST) X(DOT11_DESIRED_BSSID_LIST) X(DOT11_DESIRED_BSS_TYPE) X(DOT11_CONNECT_REQUEST) X(DOT11_EXCLUDE_UNENCRYPTED) X(DOT11_STATISTICS) X(DOT11_PRIVACY_EXEMPTION_LIST) X(DOT11_ENABLED_AUTHENTICATION_ALGORITHM) X(DOT11_SUPPORTED_UNICAST_ALGORITHM_PAIR) X(DOT11_ENABLED_UNICAST_CIPHER_ALGORITHM) X(DOT11_SUPPORTED_MULTICAST_ALGORITHM_PAIR) X(DOT11_ENABLED_MULTICAST_CIPHER_ALGORITHM) X(DOT11_CIPHER_DEFAULT_KEY_ID) X(DOT11_CIPHER_DEFAULT_KEY) X(DOT11_CIPHER_KEY_MAPPING_KEY) X(DOT11_ENUM_ASSOCIATION_INFO) X(DOT11_DISCONNECT_REQUEST) X(DOT11_UNICAST_USE_GROUP_ENABLED) X(DOT11_HARDWARE_PHY_STATE) X(DOT11_DESIRED_PHY_LIST) X(DOT11_CURRENT_PHY_ID) X(DOT11_MEDIA_STREAMING_ENABLED) X(DOT11_UNREACHABLE_DETECTION_THRESHOLD) X(DOT11_ACTIVE_PHY_LIST) X(DOT11_EXTSTA_CAPABILITY) X(DOT11_DATA_RATE_MAPPING_TABLE) X(DOT11_SUPPORTED_COUNTRY_OR_REGION_STRING) X(DOT11_PORT_STATE_NOTIFICATION) X(DOT11_IBSS_PARAMS) X(DOT11_SAFE_MODE_ENABLED) X(DOT11_HIDDEN_NETWORK_ENABLED) X(DOT11_ASSOCIATION_PARAMS)
++#define OID_LIST(X)  X(GEN_SUPPORTED_LIST) X(GEN_HARDWARE_STATUS) X(GEN_MEDIA_SUPPORTED) X(GEN_MEDIA_IN_USE) X(GEN_MAXIMUM_LOOKAHEAD) X(GEN_MAXIMUM_FRAME_SIZE) X(GEN_LINK_SPEED) X(GEN_TRANSMIT_BUFFER_SPACE) X(GEN_RECEIVE_BUFFER_SPACE) X(GEN_TRANSMIT_BLOCK_SIZE) X(GEN_RECEIVE_BLOCK_SIZE) X(GEN_VENDOR_ID) X(GEN_VENDOR_DESCRIPTION) X(GEN_VENDOR_DRIVER_VERSION) X(GEN_CURRENT_PACKET_FILTER) X(GEN_CURRENT_LOOKAHEAD) X(GEN_DRIVER_VERSION) X(GEN_MAXIMUM_TOTAL_SIZE) X(GEN_MAC_OPTIONS) X(GEN_MEDIA_CONNECT_STATUS) X(GEN_MAXIMUM_SEND_PACKETS) X(GEN_PHYSICAL_MEDIUM) X(GEN_LINK_PARAMETERS) X(GEN_INTERRUPT_MODERATION) X(GEN_STATISTICS) X(GEN_XMIT_OK) X(GEN_RCV_OK) X(GEN_XMIT_ERROR) X(GEN_RCV_ERROR) X(GEN_RCV_NO_BUFFER) X(PNP_SET_POWER) X(PNP_QUERY_POWER) X(802_3_CURRENT_ADDRESS)  X(DOT11_MPDU_MAX_LENGTH) X(DOT11_OPERATION_MODE_CAPABILITY) X(DOT11_CURRENT_OPERATION_MODE) X(DOT11_CURRENT_PACKET_FILTER) X(DOT11_SCAN_REQUEST) X(DOT11_RESET_REQUEST) X(DOT11_NIC_POWER_STATE) X(DOT11_CURRENT_PHY_TYPE) X(DOT11_OPERATIONAL_RATE_SET) X(DOT11_SUPPORTED_PHY_TYPES) X(DOT11_SUPPORTED_DATA_RATES_VALUE) X(DOT11_CURRENT_CHANNEL) X(DOT11_CURRENT_FREQUENCY) X(DOT11_PERMANENT_ADDRESS) X(DOT11_CURRENT_ADDRESS) X(DOT11_MAC_ADDRESS) X(DOT11_MULTICAST_LIST) X(DOT11_MAXIMUM_LIST_SIZE)  X(DOT11_AUTO_CONFIG_ENABLED) X(DOT11_ENUM_BSS_LIST) X(DOT11_FLUSH_BSS_LIST) X(DOT11_POWER_MGMT_REQUEST) X(DOT11_DESIRED_SSID_LIST) X(DOT11_EXCLUDED_MAC_ADDRESS_LIST) X(DOT11_DESIRED_BSSID_LIST) X(DOT11_DESIRED_BSS_TYPE) X(DOT11_CONNECT_REQUEST) X(DOT11_EXCLUDE_UNENCRYPTED) X(DOT11_STATISTICS) X(DOT11_PRIVACY_EXEMPTION_LIST) X(DOT11_ENABLED_AUTHENTICATION_ALGORITHM) X(DOT11_SUPPORTED_UNICAST_ALGORITHM_PAIR) X(DOT11_ENABLED_UNICAST_CIPHER_ALGORITHM) X(DOT11_SUPPORTED_MULTICAST_ALGORITHM_PAIR) X(DOT11_ENABLED_MULTICAST_CIPHER_ALGORITHM) X(DOT11_CIPHER_DEFAULT_KEY_ID) X(DOT11_CIPHER_DEFAULT_KEY) X(DOT11_CIPHER_KEY_MAPPING_KEY) X(DOT11_ENUM_ASSOCIATION_INFO) X(DOT11_DISCONNECT_REQUEST) X(DOT11_UNICAST_USE_GROUP_ENABLED) X(DOT11_HARDWARE_PHY_STATE) X(DOT11_DESIRED_PHY_LIST) X(DOT11_CURRENT_PHY_ID) X(DOT11_MEDIA_STREAMING_ENABLED) X(DOT11_UNREACHABLE_DETECTION_THRESHOLD) X(DOT11_ACTIVE_PHY_LIST) X(DOT11_EXTSTA_CAPABILITY) X(DOT11_DATA_RATE_MAPPING_TABLE) X(DOT11_SUPPORTED_COUNTRY_OR_REGION_STRING) X(DOT11_PORT_STATE_NOTIFICATION) X(DOT11_IBSS_PARAMS) X(DOT11_SAFE_MODE_ENABLED) X(DOT11_HIDDEN_NETWORK_ENABLED) X(DOT11_ASSOCIATION_PARAMS)
+ #define ENTRY(name) OID_##name,
+ const NDIS_OID StaOids[]={OID_LIST(ENTRY)};
+ const ULONG StaOidBytes=sizeof(StaOids);
+@@ -38,7 +38,7 @@ static NDIS_STATUS query(STA *s,IO *io){STA_CONFIG *c=&s->cfg;ULONG phy=c->phy,a
+  case OID_GEN_STATISTICS:{NDIS_STATISTICS_INFO p={0};DOT_HDR(&p);p.SupportedStatistics=NDIS_STATISTICS_FLAGS_VALID_XMIT_ERROR|NDIS_STATISTICS_FLAGS_VALID_RCV_DISCARDS|NDIS_STATISTICS_FLAGS_VALID_BYTES_RCV|NDIS_STATISTICS_FLAGS_VALID_BYTES_XMIT;p.ifInDiscards=s->rxDrop;p.ifOutErrors=s->txFail;p.ifHCInOctets=s->rxBytes;p.ifHCOutOctets=s->txBytes;return put(io,&p,sizeof(p));}
+  case OID_DOT11_OPERATION_MODE_CAPABILITY:{DOT11_OPERATION_MODE_CAPABILITY p={0};p.uMajorVersion=2;p.uNumOfTXBuffers=STA_MAX_TX;p.uNumOfRXBuffers=1;p.uOpModeCapability=DOT11_OPERATION_MODE_EXTENSIBLE_STATION;return put(io,&p,sizeof(p));}
+  case OID_DOT11_CURRENT_OPERATION_MODE:{DOT11_CURRENT_OPERATION_MODE p={0,DOT11_OPERATION_MODE_EXTENSIBLE_STATION};return put(io,&p,sizeof(p));}
+- case OID_DOT11_MAC_ADDRESS:case OID_DOT11_CURRENT_ADDRESS:case OID_DOT11_PERMANENT_ADDRESS:return put(io,s->mac,6);case OID_DOT11_MULTICAST_LIST:return put(io,s->mcast,s->mcastN*6);case OID_DOT11_MAXIMUM_LIST_SIZE:return number(io,STA_MAX_MCAST);
++ case OID_802_3_CURRENT_ADDRESS:case OID_DOT11_MAC_ADDRESS:case OID_DOT11_CURRENT_ADDRESS:case OID_DOT11_PERMANENT_ADDRESS:return put(io,s->mac,6);case OID_DOT11_MULTICAST_LIST:return put(io,s->mcast,s->mcastN*6);case OID_DOT11_MAXIMUM_LIST_SIZE:return number(io,STA_MAX_MCAST);
+  case OID_DOT11_EXTSTA_CAPABILITY:{DOT11_EXTSTA_CAPABILITY p;StaCaps(&p);return put(io,&p,sizeof(p));}
+  case OID_DOT11_SUPPORTED_PHY_TYPES:{struct {ULONG n,total;DOT11_PHY_TYPE types[2];}p={2,2,{dot11_phy_type_erp,dot11_phy_type_ofdm}};return put(io,&p,sizeof(p));}
+  case OID_DOT11_CURRENT_PHY_TYPE:{ULONG val=phy?dot11_phy_type_ofdm:dot11_phy_type_erp;return LIST(io,DOT11_PHY_TYPE_LIST,dot11PhyType,&val,1);}
+@@ -136,7 +136,7 @@ static NDIS_STATUS set(STA *s,IO *io){STA_CONFIG *c=&s->cfg;ULONG val=0;if(io->i
+  case OID_DOT11_ASSOCIATION_PARAMS:{if(io->in<sizeof(DOT11_ASSOCIATION_PARAMS))return need(io,sizeof(DOT11_ASSOCIATION_PARAMS));DOT11_ASSOCIATION_PARAMS p;CP(&p,io->buf,sizeof(p));if(!header(io,sizeof(p))||p.uAssocRequestIEsLength>sizeof(c->ie)||!extent(io->in,p.uAssocRequestIEsOffset,p.uAssocRequestIEsLength,1)||(p.uAssocRequestIEsLength&&p.uAssocRequestIEsOffset<sizeof(p))||!sta_ies(io->buf+p.uAssocRequestIEsOffset,p.uAssocRequestIEsLength))return NDIS_STATUS_INVALID_DATA;if(s->joining||s->linked)return NDIS_STATUS_INVALID_STATE;CP(c->assocTarget,p.BSSID,6);c->ieLen=p.uAssocRequestIEsLength;CP(c->ie,io->buf+p.uAssocRequestIEsOffset,c->ieLen);io->read=io->in;return NDIS_STATUS_SUCCESS;}
+  case OID_802_3_MULTICAST_LIST:case OID_DOT11_MULTICAST_LIST:if(io->in%6||io->in>sizeof(s->mcast))return NDIS_STATUS_MULTICAST_FULL;for(ULONG i=0;i<io->in;i+=6)if(!(io->buf[i]&1))return NDIS_STATUS_INVALID_DATA;CP(s->mcast,io->buf,io->in);s->mcastN=io->in/6;io->read=io->in;return NDIS_STATUS_SUCCESS;
+  case OID_DOT11_NIC_POWER_STATE:case OID_DOT11_SAFE_MODE_ENABLED:case OID_DOT11_HIDDEN_NETWORK_ENABLED:case OID_DOT11_EXCLUDE_UNENCRYPTED:case OID_DOT11_UNICAST_USE_GROUP_ENABLED:case OID_DOT11_MEDIA_STREAMING_ENABLED:
+-  if(!io->in)return need(io,1);if(b>1)return NDIS_STATUS_INVALID_DATA;io->read=1;if(io->oid==OID_DOT11_NIC_POWER_STATE){if(s->swOn==b&&(!b||s->hw||s->power!=NdisDeviceStateD0))return NDIS_STATUS_SUCCESS;s->restarts=0;NDIS_STATUS st=StaPower(s,b&&s->power==NdisDeviceStateD0);if(st==NDIS_STATUS_ADAPTER_NOT_READY&&s->retryStart)st=NDIS_STATUS_SUCCESS;if(st==NDIS_STATUS_SUCCESS){s->swOn=b;StaRadioState(s);}return st;}
++  if(!io->in)return need(io,1);if(b>1)return NDIS_STATUS_INVALID_DATA;io->read=1;if(io->oid==OID_DOT11_NIC_POWER_STATE){if(s->swOn==b&&(!b||s->hw||s->power!=NdisDeviceStateD0))return NDIS_STATUS_SUCCESS;NDIS_STATUS st=StaSwitch(s,b);if(st==NDIS_STATUS_ADAPTER_NOT_READY&&s->retryStart)st=NDIS_STATUS_SUCCESS;if(st==NDIS_STATUS_SUCCESS){s->swOn=b;StaRadioState(s);}return st;}
+   if(io->oid==OID_DOT11_EXCLUDE_UNENCRYPTED){c->excludeUnenc=b;return NDIS_STATUS_SUCCESS;}if(io->oid==OID_DOT11_HIDDEN_NETWORK_ENABLED){c->hidden=b;return NDIS_STATUS_SUCCESS;}if(io->oid==OID_DOT11_MEDIA_STREAMING_ENABLED){if(b)return NDIS_STATUS_NOT_SUPPORTED;c->stream=b;return NDIS_STATUS_SUCCESS;}return b?NDIS_STATUS_NOT_SUPPORTED:NDIS_STATUS_SUCCESS;
+  case OID_DOT11_CURRENT_OPERATION_MODE:{DOT11_CURRENT_OPERATION_MODE p;if(io->in<sizeof(p))return need(io,sizeof(p));CP(&p,io->buf,sizeof(p));io->read=sizeof(p);return p.uCurrentOpMode==DOT11_OPERATION_MODE_EXTENSIBLE_STATION?NDIS_STATUS_SUCCESS:NDIS_STATUS_NOT_SUPPORTED;}
+  case OID_DOT11_IBSS_PARAMS:return NDIS_STATUS_NOT_SUPPORTED;
+@@ -162,8 +162,8 @@ static NDIS_STATUS set(STA *s,IO *io){STA_CONFIG *c=&s->cfg;ULONG val=0;if(io->i
+  default:return NDIS_STATUS_NOT_SUPPORTED;}return NDIS_STATUS_SUCCESS;}
+ static NDIS_STATUS method(STA *s,IO *io){if(io->oid==OID_DOT11_ENUM_BSS_LIST)return enum_bss(s,io);if(io->oid!=OID_DOT11_RESET_REQUEST)return NDIS_STATUS_NOT_SUPPORTED;
+  DOT11_RESET_REQUEST p;if(io->in<sizeof(p))return need(io,sizeof(p));if(io->out<sizeof(DOT11_STATUS_INDICATION)){io->needed=sizeof(DOT11_STATUS_INDICATION);return NDIS_STATUS_BUFFER_TOO_SHORT;}CP(&p,io->buf,sizeof(p));if(p.dot11ResetType<dot11_reset_type_phy||p.dot11ResetType>dot11_reset_type_phy_and_mac||(!EQ(p.dot11MacAddress,StaZero,6)&&!EQ(p.dot11MacAddress,s->mac,6)))return NDIS_STATUS_INVALID_DATA;
+- /* A reset flushes pending firmware operations and keys before restoring the requested power state. */
+- StaStopOps(s,DOT11_ASSOC_STATUS_DISASSOCIATED_BY_RESET);StaPower(s,FALSE);if(p.bSetDefaultMIB&&p.dot11ResetType!=dot11_reset_type_phy)StaConfigReset(s);s->observedN=0;DOT11_STATUS_INDICATION confirmation={DOT11_STATUS_RESET_CONFIRM,NDIS_STATUS_SUCCESS};if(s->swOn&&s->power==NdisDeviceStateD0)confirmation.ndisStatus=StaPower(s,TRUE);io->read=sizeof(p);return put(io,&confirmation,sizeof(confirmation));}
++ /* A reset ends what is under way and takes the keys back; the firmware goes on running. A chip that does not run is started, if the radio is to be on. */
++ StaIdle(s,DOT11_ASSOC_STATUS_DISASSOCIATED_BY_RESET);if(p.bSetDefaultMIB&&p.dot11ResetType!=dot11_reset_type_phy)StaConfigReset(s);s->observedN=0;DOT11_STATUS_INDICATION confirmation={DOT11_STATUS_RESET_CONFIRM,NDIS_STATUS_SUCCESS};if(s->swOn&&s->power==NdisDeviceStateD0)confirmation.ndisStatus=StaPower(s,TRUE);io->read=sizeof(p);return put(io,&confirmation,sizeof(confirmation));}
+ static NDIS_STATUS answer(STA *s,PNDIS_OID_REQUEST r){IO io={0};NDIS_STATUS st;io.id=r->RequestId;switch(r->RequestType){
+  case NdisRequestQueryInformation:case NdisRequestQueryStatistics:io.oid=r->DATA.QUERY_INFORMATION.Oid;io.buf=r->DATA.QUERY_INFORMATION.InformationBuffer;io.out=r->DATA.QUERY_INFORMATION.InformationBufferLength;st=query(s,&io);r->DATA.QUERY_INFORMATION.BytesWritten=io.written;r->DATA.QUERY_INFORMATION.BytesNeeded=io.needed;return st;
+  case NdisRequestSetInformation:io.oid=r->DATA.SET_INFORMATION.Oid;io.buf=r->DATA.SET_INFORMATION.InformationBuffer;io.in=r->DATA.SET_INFORMATION.InformationBufferLength;st=set(s,&io);r->DATA.SET_INFORMATION.BytesRead=io.read;r->DATA.SET_INFORMATION.BytesNeeded=io.needed;return st;
+diff --git a/wifi-ndis/sta.h b/wifi-ndis/sta.h
+index fc82307..089259d 100644
+--- a/wifi-ndis/sta.h
++++ b/wifi-ndis/sta.h
+@@ -43,7 +43,8 @@ void StaWorkEvents(STA *s); void StaStartOps(STA *s); void StaStopOps(STA *s,ULO
+ void StaReceive(void *,const mw_u8 *,unsigned); NDIS_STATUS StaTransmit(STA *,PNET_BUFFER_LIST);
+ /* One line of the record that ../triad-r7/wifi-connect/trail.py reads: numbers only, never a name, an address or a key. */
+ enum { TRAIL_REQUEST=1, TRAIL_TOLD=4, TRAIL_START=6, TRAIL_PAUSE, TRAIL_RESTART, TRAIL_INIT, TRAIL_HALT, TRAIL_SENT, TRAIL_RECEIVED, TRAIL_BUS,
+-       TRAIL_REFUSED=MW_NOTE_REFUSED, TRAIL_EVENT=MW_NOTE_EVENT, TRAIL_FOUND, TRAIL_CHOSEN, TRAIL_FAULT, TRAIL_SOUGHT };
++       TRAIL_REFUSED=MW_NOTE_REFUSED, TRAIL_EVENT=MW_NOTE_EVENT, TRAIL_FOUND, TRAIL_CHOSEN, TRAIL_FAULT, TRAIL_SOUGHT,
++       TRAIL_CHIP=MW_NOTE_CHIP };
+ void StaTrail(ULONG kind,ULONG a,ULONG b,ULONG c);
+-NDIS_STATUS StaPower(STA *,BOOLEAN); void StaLinkState(STA *); void StaLinkEnd(STA *,ULONG); void StaRadioState(STA *);
++NDIS_STATUS StaPower(STA *,BOOLEAN); NDIS_STATUS StaSwitch(STA *,BOOLEAN); void StaIdle(STA *,ULONG reason); void StaLinkState(STA *); void StaLinkEnd(STA *,ULONG); void StaRadioState(STA *);
+ #endif
+diff --git a/wifi-ndis/tests/armnt.py b/wifi-ndis/tests/armnt.py
+index 946b561..028b98f 100644
+--- a/wifi-ndis/tests/armnt.py
++++ b/wifi-ndis/tests/armnt.py
+@@ -390,7 +390,7 @@ class Miniport:
+         elif name == 'enable':
+             status = self.card.enable(None, b, c)
+         elif name == 'delay':
+-            self.card.ms += max(1, (b + 999) // 1000)
++            self.card.waited(max(1, b))
+         elif name == 'now':
+             status = self.card.ms
+         elif name == 'IoOpenDeviceRegistryKey':
+diff --git a/wifi-ndis/tests/ndis_regression.py b/wifi-ndis/tests/ndis_regression.py
+index c77d266..ba00e6c 100644
+--- a/wifi-ndis/tests/ndis_regression.py
++++ b/wifi-ndis/tests/ndis_regression.py
+@@ -271,8 +271,10 @@ class Net:
+     def boot(self):
+         m, k = self.m, self.k
+         assert m.card.mac == MODEL_MAC
+-        for name in ('DOT11_CURRENT_ADDRESS', 'DOT11_PERMANENT_ADDRESS'):
++        for name in ('DOT11_CURRENT_ADDRESS', 'DOT11_PERMANENT_ADDRESS', '802_3_CURRENT_ADDRESS'):     # the last one is what netsh shows
+             require(self.query(name, 6) == MODEL_MAC, name)
++        listed = [oid for oid, in struct.iter_unpack('<I', self.query('GEN_SUPPORTED_LIST', 1024))]
++        require(k['OID_802_3_CURRENT_ADDRESS'] in listed and k['OID_DOT11_CURRENT_ADDRESS'] in listed, 'list of the requests the driver knows')
+         general = m.attributes[k['NDIS_OBJECT_TYPE_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES']]
+         t = 'NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES'
+         for field in ('CurrentMacAddress', 'PermanentMacAddress'):
+diff --git a/wifi-ndis/tests/power_15035.py b/wifi-ndis/tests/power_15035.py
+index eb8414c..3b6302b 100644
+--- a/wifi-ndis/tests/power_15035.py
++++ b/wifi-ndis/tests/power_15035.py
+@@ -1,5 +1,5 @@
+ #!/usr/bin/env python3
+-"""Drive the registered F1 callbacks and worker through late F2 arrival and power transitions."""
++"""Drive the registered F1 callbacks and worker through late F2 arrival, power transitions, resets and the radio switch."""
+ import json
+ import struct
+ import sys
+@@ -39,17 +39,18 @@ class PowerMiniport(Miniport):
+                 cpu.reg_write(UC_ARM_REG_R0, self.k['STATUS_DEVICE_NOT_READY'])
+                 cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
+                 return
+-            # Reloading the embedded firmware resets the chip FIFO and sequence numbers.
+-            elapsed = self.card.ms
+-            self.card = Card()
+-            self.card.ms = elapsed
++            # Reloading the embedded firmware resets the chip FIFO and sequence numbers. The chip stays the same one: how function 1
++            # and the clock were left decides whether it starts again.
++            old, self.card = self.card, Card()
++            self.card.ms, self.card.asleep, self.card.clocked = old.ms, old.asleep, old.clocked
++            self.card.asked, self.card.enabled = old.asked & {1}, old.enabled & {1}
+             self.card.fail_f1 = self.fail_f1
+             self.cards.append(self.card)
+             self.file, self.bus = self.alloc(32), self.arg(0)
+             self.put32(self.bus + self.file_offset, self.file)
+         elif name == 'ObfDereferenceObject':
+             require(self.file is not None and self.arg(0) == self.file, 'F2 released wrong file')
+-            require(not self.card.enabled, 'F2 released before stopping device functions')
++            require(self.card.enabled <= {1}, 'F2 released before stopping function 2')
+             self.releases.append(self.file)
+             self.file = None
+             cpu.reg_write(UC_ARM_REG_R0, 0)
+@@ -75,6 +76,26 @@ class PowerMiniport(Miniport):
+         self.pump()
+ 
+ 
++def names():
++    wdk_abi.CONSTANTS.extend('NdisShutdownPowerOff NdisShutdownBugCheck STATUS_DEVICE_NOT_READY OID_PNP_SET_POWER NdisDeviceStateD0 NdisDeviceStateD3 OID_DOT11_NIC_POWER_STATE OID_DOT11_HARDWARE_PHY_STATE NDIS_STATUS_DOT11_PHY_STATE_CHANGED OID_DOT11_RESET_REQUEST dot11_reset_type_phy_and_mac DOT11_STATUS_RESET_CONFIRM NDIS_STATUS_ADAPTER_NOT_READY NDIS_STATUS_DOT11_POWER_STATE_INVALID NDIS_STATUS_PAUSED DOT11_ASSOC_STATUS_DISASSOCIATED_BY_RESET'.split())
++    wdk_abi.FIELDS['DOT11_PHY_STATE_PARAMETERS'] = 'bHardwarePhyState bSoftwarePhyState'
++    wdk_abi.FIELDS['NDIS_MINIPORT_DRIVER_CHARACTERISTICS'] += ' ShutdownHandlerEx'
++
++
++def ask_reset(net):
++    m, k = net.m, net.k
++    confirm, _, _ = net.oid('DOT11_RESET_REQUEST', p32(k['dot11_reset_type_phy_and_mac']) + bytes(6) + b'\1\0', out=8, method='method')
++    require(confirm[:8] == p32(k['DOT11_STATUS_RESET_CONFIRM']) + p32(k['NDIS_STATUS_SUCCESS']) and m.card.enabled == {1, 2}, 'the chip does not run after the reset')
++
++
++def search(net):
++    m, k = net.m, net.k
++    net.oid('DOT11_SCAN_REQUEST', net.scan_input())
++    m.card.scan_report()
++    m.pump()
++    require(m.events[-1] == (k['NDIS_STATUS_DOT11_SCAN_CONFIRM'], net.request_id, p32(k['NDIS_STATUS_SUCCESS'])), 'a search')
++
++
+ def reset_first():
+     """Windows' nwifi asks for the radio state and then for a reset as soon as it is bound to the adapter: the reset can be
+     the first start of the chip. The WLAN service must not have heard of a radio that is off, nor hear it afterwards."""
+@@ -82,9 +103,7 @@ def reset_first():
+     net, k = Net(m), m.k
+     hardware = [net.query('DOT11_HARDWARE_PHY_STATE', 1)]
+     m.available = True
+-    def reset():
+-        confirm, _, _ = net.oid('DOT11_RESET_REQUEST', p32(k['dot11_reset_type_phy_and_mac']) + bytes(6) + b'\1\0', out=8, method='method')
+-        require(confirm[:8] == p32(k['DOT11_STATUS_RESET_CONFIRM']) + p32(k['NDIS_STATUS_SUCCESS']) and m.card.enabled == {1, 2}, 'the reset did not start the chip')
++    reset = lambda: ask_reset(net)
+     reset()
+     hardware.append(net.query('DOT11_HARDWARE_PHY_STATE', 1))
+     states = [body[k['DOT11_PHY_STATE_PARAMETERS.bHardwarePhyState']] for code, _, body in m.events if code == k['NDIS_STATUS_DOT11_PHY_STATE_CHANGED']]
+@@ -95,11 +114,118 @@ def reset_first():
+     done = [(rid, body) for code, rid, body in m.events if code == k['NDIS_STATUS_DOT11_SCAN_CONFIRM']]
+     require(done == [(net.request_id, p32(k['NDIS_STATUS_SUCCESS']))], 'no search after the reset')
+     # The same reset comes right before every connection. What was found before stays, for Windows and for the driver.
+-    found = net.bss_cache()
++    # The firmware goes on running: on the tablet the chip did not start again after it had been stopped for a reset.
++    found, said = net.bss_cache(), len(m.card.commands)
++    reset()
++    require(found and net.bss_cache() == found and len(m.card.commands) == said, 'the reset forgot the networks, or asked something of the firmware')
++    eth = REMOTE + MODEL_MAC + bytes.fromhex('0800') + bytes(range(46))
++    def use():
++        net.oid('DOT11_CURRENT_PACKET_FILTER', p32(k['DOT11_PACKET_TYPE_DIRECTED_DATA'] | k['DOT11_PACKET_TYPE_BROADCAST_DATA']))
++        net.configure()
++        net.connect()
++        net.key()
++        net.key(pairwise=False)
++        net.port(True)
++        net.send(eth)
++        net.receive(MODEL_MAC + REMOTE + bytes.fromhex('0806') + bytes(46), True)
++    for ended in (0, 300, None):                # how late the firmware tells the end of the connection; None: never
++        use()
++        m.card.hangs_up, first, said = ended, len(m.events), len(m.card.commands)
++        reset()
++        told = [(code, body) for code, _, body in m.events[first:]]
++        t = 'DOT11_DISASSOCIATION_PARAMETERS'
++        require([code for code, _ in told] == [k['NDIS_STATUS_DOT11_DISASSOCIATION'], k['NDIS_STATUS_LINK_STATE']] and
++                net.field(told[0][1], t, 'uReason') == k['DOT11_ASSOC_STATUS_DISASSOCIATED_BY_RESET'], 'what Windows hears of a reset in a connection')
++        require(m.card.commands[said:] == [(52, 2)] + [('wsec_key', 263)] * 4 and not m.card.held, 'a reset ends the connection in the firmware and takes its keys back')
++        m.pump()
++        require(len(m.events) == first + 2, 'the end of the connection was told twice')
++    use()
++    reset()
++    net.oid('DOT11_SCAN_REQUEST', net.scan_input())
+     reset()
+-    require(len(m.cards) == 2 and found and net.bss_cache() == found, 'the reset forgot the networks')
++    require(m.events[-1] == (k['NDIS_STATUS_DOT11_SCAN_CONFIRM'], net.request_id - 1, p32(k['NDIS_STATUS_REQUEST_ABORTED'])) and m.card.aborts == 1, 'a reset during a search')
++    m.pump()
++    search(net)
++    use()
++    require(len(m.cards) == 1 and not m.releases, 'a reset stopped the chip')
++    # Only a chip that does not answer any more is stopped, and started again at once.
++    m.card.drop = True
++    reset()
++    require(len(m.cards) == 2 and len(m.releases) == 1 and not m.card.commands[-1:] == [(52, 2)], 'no new start of a chip that does not answer')
++    search(net)
++    use()
++
++
++def switched():
++    """The user's switch. The firmware goes on running with its radio off; only a chip that does not obey is stopped and started again."""
++    m = PowerMiniport(wdk_abi.load())
++    m.available = True
++    m.initialize()
++    net, k = Net(m), m.k
++    def switch(on, runs, starts):
++        net.oid('DOT11_NIC_POWER_STATE', bytes([on]))
++        state = [body[k['DOT11_PHY_STATE_PARAMETERS.bSoftwarePhyState']] for code, _, body in m.events if code == k['NDIS_STATUS_DOT11_PHY_STATE_CHANGED']][-1]
++        require(state == on and net.query('DOT11_NIC_POWER_STATE', 1) == bytes([on]) and net.query('DOT11_HARDWARE_PHY_STATE', 1) == b'\1', 'state of the switch')
++        require((bool(m.file), len(m.cards)) == (runs, starts) and (not runs or m.card.up == bool(on)) and m.card.enabled == ({1, 2} if runs else {1}), f'switched {on}: {m.file} {len(m.cards)} {m.card.up}')
++    net.boot()
+     net.configure()
+-    net.connect()
++    for state in ('nothing', 'search', 'connection', 'nothing'):
++        if state == 'connection': net.connect()
++        if state == 'search': net.oid('DOT11_SCAN_REQUEST', net.scan_input())
++        switch(0, True, 1)
++        net.oid('DOT11_SCAN_REQUEST', net.scan_input(), want='DOT11_POWER_STATE_INVALID')
++        net.oid('DOT11_CONNECT_REQUEST', want='DOT11_POWER_STATE_INVALID')
++        said = len(m.card.commands)
++        m.card.ms += 60000
++        m.pump()
++        ask_reset(net)
++        require(len(m.card.commands) == said and not m.card.up, 'something was asked of the firmware while the radio is off')
++        switch(1, True, 1)
++        search(net)
++        net.configure()
++    # What the firmware refuses, or does not answer, ends in a stop; switched on it starts again.
++    m.card.refused_cmd = 3
++    switch(0, False, 1)
++    switch(1, True, 2)
++    search(net)
++    m.card.drop = True
++    switch(0, False, 2)
++    switch(1, True, 3)
++    switch(0, True, 3)
++    m.card.refused_cmd = 2
++    switch(1, True, 4)
++    search(net)
++    # Power taken away while the radio is off: nothing starts before it is switched on.
++    switch(0, True, 4)
++    net.oid('PNP_SET_POWER', p32(k['NdisDeviceStateD3']))
++    require(m.file is None, 'D3 kept F2')
++    net.oid('PNP_SET_POWER', p32(k['NdisDeviceStateD0']))
++    m.card.ms += 60000
++    m.pump()
++    require(m.file is None and len(m.cards) == 4, 'started a radio that is off')
++    switch(1, True, 5)
++    search(net)
++
++
++def sleeping_chip():
++    """As on the tablet on 2026-12-26: function 1 does not get ready (step 3, result -8). The record names the registers, and a chip that
++    wakes up after all is started."""
++    m = PowerMiniport(wdk_abi.load())
++    m.available, m.card.asleep = True, 10**6
++    m.initialize()
++    notes = dict(m.notes)
++    require((notes['MochaStartStep'], notes['MochaStartResult']) == (3, 0xfffffff8), f'the start of a sleeping chip {notes}')
++    m.card.ms += 1000
++    m.pump()
++    total = struct.unpack_from('<I', m.trail, 8)[0]
++    rows = [struct.unpack_from('<4I', m.trail, 44 + 20 * i) for i in range(total)]
++    (wdk_abi.OUT / 'record-sleeping.bin').write_bytes(m.trail)     # for the script that reads it from the card
++    require([(kind & 255, *rest) for kind, *rest in rows if kind & 255 in (6, 21)] == [(21, 3, 2, 0), (6, 3, 0xfffffff8, 0)], f'the record of the failed start {rows}')
++    m.card.asleep = 5
++    m.card.ms += 1000
++    m.pump()
++    require(m.card.enabled == {1, 2} and dict(m.notes)['MochaStartStep'] == 16, 'the chip woke up, but was not started')
++    search(Net(m))
+ 
+ 
+ def slow_chip():
+@@ -161,9 +287,11 @@ def shut_down():
+ def main():
+     if not __debug__:
+         raise RuntimeError('Run with assertions enabled')
+-    wdk_abi.CONSTANTS.extend('NdisShutdownPowerOff NdisShutdownBugCheck STATUS_DEVICE_NOT_READY OID_PNP_SET_POWER NdisDeviceStateD0 NdisDeviceStateD3 OID_DOT11_NIC_POWER_STATE OID_DOT11_HARDWARE_PHY_STATE NDIS_STATUS_DOT11_PHY_STATE_CHANGED OID_DOT11_RESET_REQUEST dot11_reset_type_phy_and_mac DOT11_STATUS_RESET_CONFIRM NDIS_STATUS_ADAPTER_NOT_READY NDIS_STATUS_DOT11_POWER_STATE_INVALID NDIS_STATUS_PAUSED'.split())
+-    wdk_abi.FIELDS['DOT11_PHY_STATE_PARAMETERS'] = 'bHardwarePhyState bSoftwarePhyState'
+-    wdk_abi.FIELDS['NDIS_MINIPORT_DRIVER_CHARACTERISTICS'] += ' ShutdownHandlerEx'
++    names()
++    if sys.argv[1:]:        # only this one scenario, for a comparison with another driver
++        globals()[sys.argv[1]]()
++        print(sys.argv[1] + ': pass')
++        return
+     m = PowerMiniport(wdk_abi.load()).initialize()
+     net, k = Net(m), m.k
+     checks = []
+@@ -183,7 +311,7 @@ def main():
+         result, _, _ = net.enum_bss(4096)
+         require(net.field(result, 'DOT11_BYTE_ARRAY', 'uNumOfBytes') > 0, 'completed scan missing BSS')
+     def confirm_close():
+-        require(m.file is None and m.word(m.bus + m.file_offset) == 0 and not m.card.enabled, 'F2 remains referenced')
++        require(m.file is None and m.word(m.bus + m.file_offset) == 0 and m.card.enabled <= {1}, 'F2 remains referenced')
+     def start_late():
+         attempts = len(m.opens)
+         m.available = True
+@@ -266,10 +394,13 @@ def main():
+     scan_id = net.request_id
+     net.oid('DOT11_NIC_POWER_STATE', off)
+     scan_finished(scan_id, 'REQUEST_ABORTED')
+-    confirm_close()
+-    require(software() == off and len(m.releases) == 2, 'software off retained resources')
++    require(software() == off and m.file and m.card.enabled == {1, 2} and not m.card.up and m.card.aborts == 1 and len(m.releases) == 1,
++            'the switch stopped the chip, or left the search going')
+     net.oid('DOT11_SCAN_REQUEST', net.scan_input(), want='DOT11_POWER_STATE_INVALID')
++    net.oid('PNP_SET_POWER', p32(k['NdisDeviceStateD3']))
++    confirm_close()
+     m.available = False
++    net.oid('PNP_SET_POWER', p32(k['NdisDeviceStateD0']))
+     net.oid('DOT11_NIC_POWER_STATE', on)
+     net.oid('DOT11_SCAN_REQUEST', net.scan_input())
+     scan_id = net.request_id
+@@ -279,7 +410,7 @@ def main():
+     net.oid('DOT11_SCAN_REQUEST', net.scan_input())
+     start_late()
+     finish_scan()
+-    net.oid('DOT11_NIC_POWER_STATE', off)
++    net.oid('PNP_SET_POWER', p32(k['NdisDeviceStateD3']))
+     confirm_close()
+     require(len(m.releases) == len(set(m.releases)) == len(m.cards) == 3, 'lifecycle leaked or double-released F2')
+     checks.append('software radio-off aborts an in-flight scan; a missing-F2 scan expires, and the following request resumes normally')
+@@ -302,9 +433,9 @@ def main():
+         require(len(m.cards) == started + 1 and m.card.enabled == {1, 2} and hardware() == on and radio_states()[-1] == (1, 1),
+                 f'no automatic restart after {ms} ms')
+     m.available = True
+-    net.oid('DOT11_NIC_POWER_STATE', on)
++    net.oid('PNP_SET_POWER', p32(k['NdisDeviceStateD0']))
+     m.pump()
+-    require(hardware() == on and len(m.cards) == 4, 'software radio-on did not reload firmware')
++    require(hardware() == on and len(m.cards) == 4, 'D0 did not reload firmware')
+     for ms in (2000, 4000, 8000):
+         fail_backend()
+         restarts_after(ms)
+@@ -328,13 +459,18 @@ def main():
+     fail_backend()
+     require(net.query('GEN_MEDIA_CONNECT_STATUS', 4) == p32(k['NdisMediaStateDisconnected']), 'stale association after backend failure')
+     restarts_after(2000)
+-    net.oid('DOT11_NIC_POWER_STATE', off)
++    net.oid('PNP_SET_POWER', p32(k['NdisDeviceStateD3']))
+     confirm_close()
+     require(len(m.releases) == len(set(m.releases)) == len(m.cards) == 9, 'automatic restarts leaked or double-released F2')
+     checks.append('firmware failure releases F2; reloads after 2, 4 and 8 s, then waits for a software toggle; an association re-arms it')
+     require(all(state[0] == 1 for state in radio_states()), 'told Windows of a radio switch')
+     reset_first()
+     checks.append('a reset that comes before the first start starts the chip; Windows hears of no radio that is off, before or after; a reset keeps the networks')
++    checks.append('a later reset ends a search or a connection and takes the keys back while the firmware goes on running; only a chip that does not answer is started again')
++    switched()
++    checks.append('radio off and on, with nothing, a search or a connection under way: the firmware goes on running; a chip that refuses or does not answer is stopped, and started when switched on')
++    sleeping_chip()
++    checks.append('function 1 does not get ready: step 3, result -8 and the registers in the record; started as soon as the chip wakes up')
+     slow_chip()
+     checks.append('a chip that does not start is started again after 2, 4 and 8 s, and three times more after the switch was used')
+     shut_down()
+diff --git a/wifi-ndis/tests/wdk_abi.py b/wifi-ndis/tests/wdk_abi.py
+index 821689f..a176732 100644
+--- a/wifi-ndis/tests/wdk_abi.py
++++ b/wifi-ndis/tests/wdk_abi.py
+@@ -61,7 +61,7 @@ NDIS_STATUS_LINK_STATE NDIS_STATUS_FAILURE NDIS_RECEIVE_FLAGS_RESOURCES
+ NdisMediumNative802_11 NdisPhysicalMediumNative802_11 IF_TYPE_IEEE80211 DOT11_OPERATION_MODE_EXTENSIBLE_STATION
+ NdisRequestQueryInformation NdisRequestSetInformation NdisRequestMethod NdisParameterString
+ MediaSpecificInformation MediaConnectStateConnected MediaConnectStateDisconnected NdisHaltDeviceDisabled
+-OID_DOT11_CURRENT_ADDRESS OID_DOT11_PERMANENT_ADDRESS OID_DOT11_SCAN_REQUEST OID_DOT11_ENUM_BSS_LIST
++OID_802_3_CURRENT_ADDRESS OID_GEN_SUPPORTED_LIST OID_DOT11_CURRENT_ADDRESS OID_DOT11_PERMANENT_ADDRESS OID_DOT11_SCAN_REQUEST OID_DOT11_ENUM_BSS_LIST
+ OID_DOT11_DESIRED_SSID_LIST OID_DOT11_DESIRED_BSSID_LIST OID_DOT11_CURRENT_PACKET_FILTER
+ OID_DOT11_ENABLED_AUTHENTICATION_ALGORITHM OID_DOT11_ENABLED_UNICAST_CIPHER_ALGORITHM
+ OID_DOT11_ENABLED_MULTICAST_CIPHER_ALGORITHM OID_DOT11_ASSOCIATION_PARAMS OID_DOT11_CONNECT_REQUEST

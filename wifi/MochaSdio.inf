@@ -1,0 +1,51 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=03/01/2017,0.2.0.2
+CatalogFile=MochaSdio.cat
+PnpLockdown=1
+
+[Manufacturer]
+%Provider%=Devices,NTarm.10.0
+
+[Devices.NTarm.10.0]
+%F2%=Probe,SD\VID_02D0&PID_4354&FN_2
+
+[Probe.NT]
+CopyFiles=DriverFiles
+
+[Probe.NT.Services]
+AddService=MochaSdio,0x00000002,Service
+
+[Service]
+DisplayName=%ServiceName%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%12%\MochaSdio.sys
+
+[Probe.NT.Wdf]
+KmdfService=MochaSdio,Framework
+
+[Framework]
+KmdfLibraryVersion=1.21
+
+[DestinationDirs]
+DriverFiles=12
+
+[DriverFiles]
+MochaSdio.sys
+
+[SourceDisksNames]
+1=%Disk%,,,
+
+[SourceDisksFiles]
+MochaSdio.sys=1
+
+[Strings]
+Provider="Mocha project"
+F2="Mocha BCM4354 SDIO data function"
+ServiceName="Mocha BCM4354 SDIO function 2"
+Disk="Mocha BCM4354 SDIO"

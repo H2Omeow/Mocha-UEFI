@@ -1,0 +1,25 @@
+#include "../mocha_speaker.h"
+/* Compiled with the SYS toolchain; never linked into the driver. */
+const ULONG boardLayout[] = {
+    sizeof(MOCHA_BOARD),
+    FIELD_OFFSET(MOCHA_BOARD, regs),
+    FIELD_OFFSET(MOCHA_BOARD, mdl),
+    FIELD_OFFSET(MOCHA_BOARD, buffer),
+    FIELD_OFFSET(MOCHA_BOARD, logical),
+    FIELD_OFFSET(MOCHA_BOARD, bytes),
+    FIELD_OFFSET(MOCHA_BOARD, period),
+    FIELD_OFFSET(MOCHA_BOARD, notifyStride),
+    FIELD_OFFSET(MOCHA_BOARD, state),
+    FIELD_OFFSET(MOCHA_BOARD, mclk),
+    FIELD_OFFSET(MOCHA_BOARD, started),
+    FIELD_OFFSET(MOCHA_BOARD, running),
+    FIELD_OFFSET(MOCHA_BOARD, fault),
+    FIELD_OFFSET(MOCHA_BOARD, codecOn),
+    FIELD_OFFSET(MOCHA_BOARD, socOn),
+    FIELD_OFFSET(MOCHA_BOARD, touchedAmps),
+    FIELD_OFFSET(MOCHA_BOARD, validAmps),
+    FIELD_OFFSET(MOCHA_BOARD, carBytes),
+    FIELD_OFFSET(MOCHA_BOARD, completed),
+    FIELD_OFFSET(MOCHA_BOARD, monitorWake),
+    FIELD_OFFSET(MOCHA_BOARD, closing),
+};

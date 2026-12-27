@@ -1,0 +1,27 @@
+--- display.c
++++ display.c
+@@ -1,4 +1,5 @@
+ #include "probe.h"
++#include "binding.h"
+ #include <dxgi.h>
+ #include <d3d11.h>
+ #include <d3dcompiler.h>
+@@ -9,6 +10,8 @@
+ static const char ps_text[] = "float4 main():SV_Target { return float4(1,0,0,1); }";
+ 
+ static int draw_adapter(IDXGIAdapter1 *adapter, const DXGI_ADAPTER_DESC1 *expected) {
++    struct board_binding before, after;
++    if(!board_bound(expected->AdapterLuid,NULL,&before)) return 2;
+     HMODULE d3d=LoadLibraryExW(L"d3d11.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
+     HMODULE compiler=LoadLibraryExW(L"d3dcompiler_47.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
+     PFN_D3D11_CREATE_DEVICE create=d3d?(PFN_D3D11_CREATE_DEVICE)(void *)GetProcAddress(d3d,"D3D11CreateDevice"):NULL;
+@@ -55,7 +58,8 @@
+     ID3D11DeviceContext_Unmap(ctx,(ID3D11Resource*)staging,0);
+     CHECK_AT("device_removed",ID3D11Device_GetDeviceRemovedReason(dev));
+     if(!match) {stage="pixel_mismatch";hr=E_FAIL;goto end;}
+-    report("draw.verified=local_nvidia_luid_and_16_pixels");rc=0;
++    if(!board_bound(desc.AdapterLuid,&before,&after)) {stage="board_recheck";hr=E_FAIL;goto end;}
++    report("draw.verified=board_luid_and_16_pixels");rc=0;
+ end:
+     if(rc) report("draw.failure=%s hr=0x%08lx",stage,(DWORD)hr);
+     if(ctx) ID3D11DeviceContext_ClearState(ctx);

@@ -1,0 +1,1941 @@
+--- a/wifi/chip.c
++++ b/wifi/chip.c
+@@ -103,17 +103,18 @@
+ static mw_result identify(const struct mw_transport *t, unsigned fn)
+ {
+     struct mw_cis cis; mw_result r=mw_read_cis(&t->io,fn,&cis);
+-    if (fn && r==MW_EMPTY) return MW_OK; /* Function CIS may inherit common MANFID. */
++    if (r==MW_EMPTY) return MW_OK; /* Function CIS may inherit common MANFID. The chip's number is checked in step 5. */
+     if (r) return r;
+     return cis.vendor==MW_VENDOR && cis.product==MW_DEVICE ? MW_OK:MW_MISMATCH;
+ }
+ mw_result mw_chip_boot(struct mw_chip *c,const struct mw_transport *t,const struct mw_firmware *fw)
+ {
+     mw_u32 chip,cap,banks,info,ram=0,v,vec; unsigned i;
+-    c->step=2; TRY(identify(t,0)); TRY(identify(t,1)); TRY(identify(t,2));
+     c->step=3; TRY(t->enable(t->io.context,1,1)); c->f1=1;
+     TRY(t->enable(t->io.context,2,0));
+-    c->step=4; TRY(clock_request(t,0x28,0xc0,0x21)); TRY(wb(t,0x1000f,0));
++    c->step=4; TRY(clock_request(t,0x28,0xc0,0x21));
++    c->step=2; TRY(identify(t,0)); TRY(identify(t,1)); TRY(identify(t,2));
++    c->step=4; TRY(wb(t,0x1000f,0));
+     c->step=5; TRY(rd(t,MW_CC_BASE,&chip));
+     if ((chip&0xfffff)!=0x14354 || ((chip>>28)&15)!=1) return MW_MISMATCH;
+     c->step=6; TRY(enumerate(t,c)); c->step=7; TRY(prepare_sdio(t,&c->sdio)); c->step=8; TRY(rd(t,c->cpu.wrapper+IOCTL,&v));
+--- a/wifi/driver.c
++++ b/wifi/driver.c
+@@ -3,7 +3,7 @@
+ #include "sdbus_ops.h"
+ #include "probe_abi.h"
+ static const GUID F2=MW_F2_GUID,Probe=MW_INTERFACE_GUID;
+-typedef struct { MW_SD_FN sd; WDFWAITLOCK lock; BOOLEAN online; ULONG irq; WCHAR parent[MW_PARENT_CHARS]; struct mw_snapshot snapshot; } FUNCTION;
++typedef struct { MW_SD_FN sd; WDFWAITLOCK lock; BOOLEAN online; ULONG irq; WCHAR parent[MW_PARENT_CHARS]; struct mw_snapshot snapshot; MW_GATE *gate; } FUNCTION;
+ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(FUNCTION,Ctx)
+ DRIVER_INITIALIZE DriverEntry;
+ EVT_WDF_DRIVER_DEVICE_ADD Add;
+@@ -11,6 +11,7 @@
+ EVT_WDF_DEVICE_RELEASE_HARDWARE Release;
+ EVT_WDF_DEVICE_D0_ENTRY D0;
+ EVT_WDF_DEVICE_D0_EXIT ExitD0;
++EVT_WDF_OBJECT_CONTEXT_DESTROY Gone;
+ EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL Query;
+ EVT_WDF_IO_QUEUE_IO_INTERNAL_DEVICE_CONTROL F2Control;
+ NTSTATUS Prepare(WDFDEVICE d,WDFCMRESLIST raw,WDFCMRESLIST resources)
+@@ -33,16 +34,19 @@
+     s->function_pointer=fn.address; s->function_vendor=fn.vendor; s->function_product=fn.product;
+     for(i=0;i<4;i++) { r=mw_sd_direct(&c->sd,0,0,addr[i],&val); if(r) { s->cccr_status=r; break; } *fields[i]=val; }
+     s->bus_status=c->sd.lastStatus;
+-    if(!s->cccr_status && !s->common_status && common.vendor==MW_VENDOR && common.product==MW_DEVICE &&
++    /* Windows has matched this device by the same numbers. A chip whose clock has stopped tells nothing; F1 asks for the clock first. */
++    if(!s->cccr_status && ((int)s->common_status==MW_EMPTY || (!s->common_status && common.vendor==MW_VENDOR && common.product==MW_DEVICE)) &&
+         ((int)s->function_status==MW_EMPTY || (!s->function_status && fn.vendor==MW_VENDOR && fn.product==MW_DEVICE))) { c->online=TRUE; st=STATUS_SUCCESS; }
+-    WdfWaitLockRelease(c->lock);
++    WdfWaitLockRelease(c->lock); if(NT_SUCCESS(st)) ExReInitializeRundownProtection(&c->gate->run);
+     if(previous==WdfPowerDeviceD3Final) { /* the first start, not a wake-up; MochaCard is a struct mw_snapshot */
+         mw_sd_note(WdfDeviceWdmGetPhysicalDevice(d),L"MochaCard",REG_BINARY,s,sizeof(*s)); mw_sd_note32(WdfDeviceWdmGetPhysicalDevice(d),L"MochaCardStatus",(ULONG)st); }
+     return st;
+ }
+ NTSTATUS ExitD0(WDFDEVICE d,WDF_POWER_DEVICE_STATE target)
+ {
+-    FUNCTION *c=Ctx(d); UNREFERENCED_PARAMETER(target); WdfWaitLockAcquire(c->lock,NULL); c->online=FALSE; WdfWaitLockRelease(c->lock); return STATUS_SUCCESS;
++    /* The power goes when this returns: no request may be on its way any more, F1's own included. */
++    FUNCTION *c=Ctx(d); UNREFERENCED_PARAMETER(target); ExWaitForRundownProtectionRelease(&c->gate->run); ExRundownCompleted(&c->gate->run);
++    WdfWaitLockAcquire(c->lock,NULL); c->online=FALSE; WdfWaitLockRelease(c->lock); return STATUS_SUCCESS;
+ }
+ NTSTATUS Release(WDFDEVICE d,WDFCMRESLIST list)
+ {
+@@ -68,7 +72,7 @@
+     if(!c->online) st=STATUS_DEVICE_NOT_READY;
+     else if(irp->Cancel) st=STATUS_CANCELLED;
+     else switch(r->operation) {
+-    case MW_F2_IDENTIFY: RtlCopyMemory(r->parent,c->parent,sizeof(c->parent)); r->result=MW_OK; st=STATUS_SUCCESS; break;
++    case MW_F2_IDENTIFY: RtlCopyMemory(r->parent,c->parent,sizeof(c->parent)); InterlockedIncrement(&c->gate->users); r->gate=c->gate; r->result=MW_OK; st=STATUS_SUCCESS; break;
+     case MW_F2_ENABLE: r->result=mw_sd_enable(&c->sd,!!r->write); st=STATUS_SUCCESS; break;
+     case MW_F2_FIFO:
+         if(r->buffer && r->bytes && r->bytes<=32768 && !(r->bytes&3) && !!r->increment==!!r->write) {
+@@ -78,12 +82,14 @@
+     r->busStatus=c->sd.lastStatus; r->busCommand=c->sd.lastCommand;
+     WdfWaitLockRelease(c->lock); WdfRequestComplete(w,st);
+ }
++void Gone(WDFOBJECT d) { mw_gate_drop(Ctx(d)->gate); }
+ NTSTATUS Add(WDFDRIVER driver,PWDFDEVICE_INIT init)
+ {
+     WDFDEVICE d; WDF_PNPPOWER_EVENT_CALLBACKS p; WDF_OBJECT_ATTRIBUTES a; WDF_IO_QUEUE_CONFIG q; NTSTATUS st; UNREFERENCED_PARAMETER(driver);
+     WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&p); p.EvtDevicePrepareHardware=Prepare; p.EvtDeviceReleaseHardware=Release; p.EvtDeviceD0Entry=D0; p.EvtDeviceD0Exit=ExitD0;
+-    WdfDeviceInitSetPnpPowerEventCallbacks(init,&p); WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&a,FUNCTION); a.ExecutionLevel=WdfExecutionLevelPassive;
++    WdfDeviceInitSetPnpPowerEventCallbacks(init,&p); WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&a,FUNCTION); a.ExecutionLevel=WdfExecutionLevelPassive; a.EvtDestroyCallback=Gone;
+     st=WdfDeviceCreate(&init,&a,&d); if(!NT_SUCCESS(st)) return st;
++    Ctx(d)->gate=mw_gate_new(); if(!Ctx(d)->gate) return STATUS_INSUFFICIENT_RESOURCES;
+     WDF_OBJECT_ATTRIBUTES_INIT(&a); a.ParentObject=d; st=WdfWaitLockCreate(&a,&Ctx(d)->lock); if(!NT_SUCCESS(st)) return st;
+     st=WdfDeviceCreateDeviceInterface(d,&F2,NULL); if(!NT_SUCCESS(st)) return st;
+     st=WdfDeviceCreateDeviceInterface(d,&Probe,NULL); if(!NT_SUCCESS(st)) return st;
+--- a/wifi/fullmac.c
++++ b/wifi/fullmac.c
+@@ -140,9 +140,11 @@
+     flags=be16(p+26); kind=be32(p+28); status=be32(p+32); reason=be32(p+36); len=be32(p+44);
+     if(len>n-72) return MW_FORMAT;
+     if(kind==69) return scan_event(f,p+72,len,status);
++    if(f->cb.note) f->cb.note(f->cb.context,MW_NOTE_EVENT,kind|(mw_u32)flags<<16,status,reason);
++    if(kind==17) { if(f->cb.mic && f->phase==MW_PHASE_ASSOCIATED) f->cb.mic(f->cb.context,!!(flags&4)); return MW_OK; }
+     if(kind==41) { f->fwer=status; return MW_FIRMWARE; }
+-    /* SET_SSID is the station association result. LINK may precede SET_SSID. */
+-    if(f->phase==MW_PHASE_ASSOCIATING && (kind==0 || (kind==16 && status==3))) {
++    /* As wl_is_linkup() and wl_is_nonetwork(): a link event with the link flag or SET_SSID, whichever comes first. */
++    if(f->phase==MW_PHASE_ASSOCIATING && (kind==0 || (kind==16 && (status==3 || (flags&1))))) {
+         link(f,!status,p+48,status,reason);
+     } else if((f->phase==MW_PHASE_ASSOCIATING || f->phase==MW_PHASE_ASSOCIATED) &&
+               ((kind==16 && !(flags&1)) || kind==5 || kind==6 || kind==11 || kind==12)) {
+@@ -316,7 +318,10 @@
+     while(!r && !f->received) { r=poll(f); if(!r && !f->received) { if(now(f)-start>=2000) r=MW_TIMEOUT; else f->bus.delay_us(f->bus.io.context,1000); } }
+     /* A command whose frame could not be written fails on its own and the adapter goes on, as the error
+        brcmf_sdio_bus_txctl() returns upstream. */
+-    f->waiting=0; if(r) return dropped?r:fault(f,r); return f->fwer?MW_FIRMWARE:MW_OK;
++    f->waiting=0;
++    if((r || f->fwer) && f->cb.note) f->cb.note(f->cb.context,MW_NOTE_REFUSED,cmd,length>=4 && (cmd==262 || cmd==263)?be32(data):0,r?(mw_u32)r:f->fwer);
++    if(r) return dropped?r:fault(f,r);
++    return f->fwer?MW_FIRMWARE:MW_OK;
+ }
+ static mw_result var(struct mw_fullmac *f,const char *name,int set,const mw_u8 *data,unsigned size,unsigned space)
+ {
+@@ -339,7 +344,7 @@
+ }
+ static mw_result configure(struct mw_fullmac *f,const mw_u8 *mac)
+ {
+-    mw_u8 mask[16], tmp[4]={0}; const unsigned ev[]={0,5,6,11,12,16,41,69}; unsigned i; mw_result r;
++    mw_u8 mask[16], tmp[4]={0}; const unsigned ev[]={0,3,5,6,7,11,12,16,17,41,69}; unsigned i; mw_result r;
+     TRY(var(f,"cur_etheraddr",1,mac,6,0)); TRY(var(f,"cur_etheraddr",0,0,0,32));
+     if(f->length<6 || !equal(mac,f->control,6)) return MW_MISMATCH;
+     TRY(var(f,"event_msgs",0,0,0,sizeof(mask))); if(f->length<sizeof(mask)) return MW_FORMAT;
+@@ -382,27 +387,36 @@
+     if(f->phase==MW_PHASE_ASSOCIATING && now(f)-f->join_time>20000) { (void)mw_disconnect(f); if(f->phase==MW_PHASE_ASSOCIATING) link(f,0,f->target,4,0); }
+     return MW_OK;
+ }
++/* How this firmware numbers channels: 1 before 802.11ac, 2 since then. */
++static mw_result numbering(struct mw_fullmac *f)
++{
++    mw_u8 query[4]={0}; unsigned version;
++    if(f->ioctl_version) return MW_OK;
++    TRY(control(f,WLC_GET_VERSION,0,query,4));
++    if(f->length<4) return MW_FORMAT;
++    version=le32(f->control);
++    if(version!=1 && version!=2) return MW_UNSUPPORTED;
++    f->ioctl_version=version; return MW_OK;
++}
++/* wl_ch_host_to_driver selects a 20 MHz chanspec with no control sideband. */
++static unsigned spec_base(const struct mw_fullmac *f,unsigned band)
++{
++    if(f->ioctl_version==1) return band==MW_SCAN_BAND_2G?0x2b00u:0x1b00u;
++    return band==MW_SCAN_BAND_2G?0x1000u:0xd000u;
++}
+ static mw_result scan_channel_list(struct mw_fullmac *f,unsigned band,mw_u8 *out,unsigned *written)
+ {
+     mw_u8 query[4+4*MAX_SCAN_CHANNELS]={0};
+-    unsigned count,i,channel,spec_base; mw_u8 bit;
++    unsigned count,i,channel,base; mw_u8 bit;
+     *written=0;
+-    if(!f->ioctl_version) {
+-        TRY(control(f,WLC_GET_VERSION,0,query,4));
+-        if(f->length<4) return MW_FORMAT;
+-        unsigned version=le32(f->control);
+-        if(version!=1 && version!=2) return MW_UNSUPPORTED;
+-        f->ioctl_version=version;
+-    }
++    TRY(numbering(f));
+     /* Mocha wl_get_valid_channels uses a wl_uint32_list_t with its input capacity in count. */
+     put32(query,MAX_SCAN_CHANNELS);
+     TRY(control(f,WLC_GET_VALID_CHANNELS,0,query,sizeof(query)));
+     if(f->length<4) return MW_FORMAT;
+     count=le32(f->control);
+     if(count>MAX_SCAN_CHANNELS || count>(f->length-4)/4) return MW_FORMAT;
+-    /* wl_ch_host_to_driver selects a 20 MHz chanspec with no control sideband. */
+-    if(f->ioctl_version==1) spec_base=band==MW_SCAN_BAND_2G?0x2b00u:0x1b00u;
+-    else spec_base=band==MW_SCAN_BAND_2G?0x1000u:0xd000u;
++    base=spec_base(f,band);
+     fill(f->scan_channels,0,sizeof(f->scan_channels));
+     for(i=0;i<count;i++) {
+         channel=le32(f->control+4+4*i);
+@@ -411,7 +425,7 @@
+         bit=(mw_u8)(1u<<(channel%8));
+         if(f->scan_channels[channel/8]&bit) continue;
+         f->scan_channels[channel/8]|=bit;
+-        put16(out+2*(*written),spec_base|channel);
++        put16(out+2*(*written),base|channel);
+         ++*written;
+     }
+     return *written?MW_OK:MW_UNSUPPORTED;
+@@ -447,12 +461,25 @@
+ {
+     mw_u8 cmd[269]; unsigned sz; while(n) { sz=2+ies[1]; fill(cmd,0,12); copy(cmd,add?"add":"del",3); put32(cmd+4,1); put32(cmd+8,0x20); copy(cmd+12,ies,sz); TRY(var(f,"vndr_ie",1,cmd,12+sz,0)); ies+=sz; n-=sz; } return MW_OK;
+ }
++/* As wl_cfg80211_connect(): the variable "join" with the router's channel and a longer stay there than a search makes,
++   and for a firmware without that variable command 26. */
++static mw_result associate(struct mw_fullmac *f,const struct mw_join_params *j)
++{
++    mw_u8 p[70]={0}; unsigned known=0; mw_result r;
++    if(j->channel && j->channel<255) { r=numbering(f); if(!usable(f)) return r; known=!r; }
++    put32(p,j->ssid.length); copy(p+4,j->ssid.bytes,j->ssid.length);
++    p[36]=255; put32(p+40,known?320/20:~0u); put32(p+44,known?320:~0u); put32(p+48,known?400:~0u); put32(p+52,~0u);
++    if(zero_mac(j->bssid)) fill(p+56,255,6); else copy(p+56,j->bssid,6);
++    if(known) { put32(p+64,1); put16(p+68,spec_base(f,channel_band(j->channel))|j->channel); }
++    r=var(f,"join",1,p,known?70:68,0); if(r!=MW_FIRMWARE) return r;
++    copy(p+36,p+56,14); return control(f,26,1,p,known?50:48);
++}
+ mw_result mw_join(struct mw_fullmac *f,const struct mw_join_params *j)
+ {
+-    mw_u8 join[48]={0}, extras[512]; unsigned n,sz,nextra=0,rsn_len=0; const mw_u8 *p,*rsn=0; mw_result r;
++    mw_u8 extras[512]; unsigned n,sz,nextra=0,rsn_len=0; const mw_u8 *p,*rsn=0; mw_result r;
+     if(!usable(f)) return MW_OFFLINE;
+     if(f->phase!=MW_PHASE_READY || f->scanning) return MW_BUSY;
+-    if(!j || !j->ssid.length || j->ssid.length>32 || (j->security!=MW_OPEN && j->security!=MW_WPA2_CCMP) ||
++    if(!j || !j->ssid.length || j->ssid.length>32 || j->security>MW_WPA2_CCMP_TKIP ||
+        (!zero_mac(j->bssid) && !unicast(j->bssid)) || j->ie_size>2304 || (j->ie_size && !j->association_ies) || !ies_ok(j->association_ies,j->ie_size)) return MW_RANGE;
+     p=j->association_ies; n=j->ie_size;
+     while(n) { sz=2+p[1]; if(p[0]==48) { if(rsn) return MW_FORMAT; rsn=p; rsn_len=sz; }
+@@ -462,22 +489,18 @@
+         } n-=sz; p+=sz;
+     }
+     if(j->security==MW_OPEN && rsn) return MW_FORMAT;
+-    if(j->security==MW_WPA2_CCMP && !rsn) {
++    if(j->security && !rsn) {
+         /* Windows can supply only additional IEs. This request negotiates the selected PSK / CCMP suite. */
+         static const mw_u8 personal[]={48,20,1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0};
+-        rsn=personal; rsn_len=sizeof(personal);
++        static const mw_u8 mixed[]={48,20,1,0,0,15,172,2,1,0,0,15,172,4,1,0,0,15,172,2,0,0};
++        rsn=j->security==MW_WPA2_CCMP?personal:mixed; rsn_len=sizeof(personal);
+     }
+     TRY(vendors(f,0,f->vendor,f->vendor_size)); f->vendor_size=0;
+     while(f->vendor_size<nextra) { sz=2+extras[f->vendor_size+1]; TRY(vendors(f,1,extras+f->vendor_size,sz)); copy(f->vendor+f->vendor_size,extras+f->vendor_size,sz); f->vendor_size+=sz; }
+-    TRY(var(f,"wpaie",1,rsn,rsn_len,0)); TRY(num(f,0,22,0)); TRY(num(f,0,134,j->security?4:0));
++    TRY(var(f,"wpaie",1,rsn,rsn_len,0)); TRY(num(f,0,22,0)); TRY(num(f,0,134,j->security==MW_WPA2_CCMP_TKIP?6:j->security?4:0)); /* both ciphers together: wl_set_set_cipher() */
+     TRY(num(f,"wpa_auth",0,j->security?0x80:0));
+-    /* OEM wl_iw.c uses one-byte iovars for drop-unencrypted and its EAPOL exception. */
+-    TRY(checked_flag(f,"rx_unencrypted_eapol",j->security==MW_WPA2_CCMP,1));
+-    TRY(checked_flag(f,"wsec_restrict",j->security==MW_WPA2_CCMP,1));
+-    put32(join,j->ssid.length); copy(join+4,j->ssid.bytes,j->ssid.length);
+-    if(zero_mac(j->bssid)) fill(join+36,255,6); else copy(join+36,j->bssid,6);
+     f->phase=MW_PHASE_ASSOCIATING; f->security=j->security; f->port=0; copy(f->target,j->bssid,6); f->join_time=now(f);
+-    r=control(f,26,1,join,sizeof(join)); if(r && f->phase==MW_PHASE_ASSOCIATING) f->phase=MW_PHASE_READY; return r;
++    r=associate(f,j); if(r && f->phase==MW_PHASE_ASSOCIATING) f->phase=MW_PHASE_READY; return r;
+ }
+ static mw_result association(struct mw_fullmac *f,mw_u8 *req,unsigned rc,unsigned *rn,mw_u8 *resp,unsigned sc,unsigned *sn,unsigned *reassoc,int body)
+ {
+@@ -518,9 +541,11 @@
+ {
+     mw_u8 key[164]={0}; mw_result r;
+     if(!usable(f) || (f->phase!=MW_PHASE_ASSOCIATED && f->phase!=MW_PHASE_ASSOCIATING)) return MW_OFFLINE;
+-    if(!k || k->index>3 || (k->pairwise && !unicast(k->peer)) || f->security!=MW_WPA2_CCMP) return MW_RANGE;
++    if(!k || k->index>3 || (k->pairwise && !unicast(k->peer)) || f->security==MW_OPEN ||
++       (!k->remove && (k->tkip!=0)==(k->pairwise || f->security!=MW_WPA2_CCMP_TKIP))) return MW_RANGE;
+     put32(key,k->index); if(k->pairwise) copy(key+156,k->peer,6); else put32(key+116,2);
+-    if(!k->remove) { put32(key+4,16); copy(key+8,k->ccmp,16); put32(key+112,4);
++    if(!k->remove) { put32(key+4,k->tkip?32:16); copy(key+8,k->ccmp,16); put32(key+112,k->tkip?2:4);
++        if(k->tkip) copy(key+24,k->mic,16); /* the order the stock driver restores before it hands the key over */
+         if(k->has_pn) { put32(key+132,1); copy(key+140,k->receive_pn+2,4); copy(key+144,k->receive_pn,2); }
+     }
+     r=var(f,"wsec_key",1,key,sizeof(key),0);
+--- a/wifi/fullmac.h
++++ b/wifi/fullmac.h
+@@ -7,6 +7,7 @@
+ #define MW_ETH_MAX 1518u
+ #define MW_OPEN 0u
+ #define MW_WPA2_CCMP 1u
++#define MW_WPA2_CCMP_TKIP 2u /* a router in WPA/WPA2 mixed mode: CCMP between it and us, TKIP for what it sends to everybody */
+ #define MW_SCAN_BAND_2G 1u
+ #define MW_SCAN_BAND_5G 2u
+ #define MW_SCAN_BAND_ALL (MW_SCAN_BAND_2G | MW_SCAN_BAND_5G)
+@@ -25,9 +26,11 @@
+ struct mw_join_params {
+     struct mw_ssid ssid; mw_u8 bssid[6]; /* all zero means any BSSID */
+     unsigned security; const mw_u8 *association_ies; unsigned ie_size;
++    unsigned channel; /* where the router was found; 0: look on all channels */
+ };
+ struct mw_key {
+     unsigned index, pairwise, remove; mw_u8 peer[6], ccmp[16], receive_pn[6]; unsigned has_pn;
++    unsigned tkip; mw_u8 mic[16]; /* a TKIP group key: ccmp holds the temporal key, mic the keys for received and for sent frames */
+ };
+ struct mw_callbacks {
+     void *context;
+@@ -36,7 +39,13 @@
+     void (*link)(void *, int associated, const mw_u8 bssid[6], mw_u32 firmware_status, mw_u32 reason);
+     void (*ethernet)(void *, const mw_u8 *frame, unsigned size);
+     void (*fault)(void *, mw_result, mw_u32 firmware_status);
++    /* These two may be missing. note: a command the firmware refused (number, first letters of the name, its error) or an event
++       of the firmware (kind and flags, status, reason). mic: a frame with a wrong TKIP check value, to everybody or to us. */
++    void (*note)(void *, unsigned what, mw_u32, mw_u32, mw_u32);
++    void (*mic)(void *, int everybody);
+ };
++#define MW_NOTE_REFUSED 15u
++#define MW_NOTE_EVENT 16u
+ struct mw_transport {
+     struct mw_io io;
+     /* Own exactly the selected function's IOEx bit and wait for its IORx transition. */
+--- a/wifi/model.py
++++ b/wifi/model.py
+@@ -19,6 +19,7 @@
+ AP = bytes.fromhex('021020304050')
+ SSID = b'Mocha-test'
+ RSN = bytes.fromhex('30140100000fac040100000fac040100000fac020000')
++MIXED = bytes.fromhex('30140100000fac020100000fac040100000fac020000')  # the same with TKIP for the router's frames to everybody
+ BSS_IE = bytes([0,len(SSID)]) + SSID + RSN
+ CMD52 = C.CFUNCTYPE(I,V,U,I,U,P)
+ CMD53 = C.CFUNCTYPE(I,V,U,I,I,U,P,U)
+@@ -33,11 +34,11 @@
+ class Firmware(C.Structure): _fields_ = [('code',P),('nvram',P),('code_size',U),('nvram_size',U)]
+ class Ssid(C.Structure): _fields_ = [('length',U),('bytes',Byte*32)]
+ class Bss(C.Structure): _fields_ = [('ssid',Ssid),('bssid',Byte*6),('channel',U),('beacon',U),('cap',U),('rssi',I),('ies',P),('ie_size',U),('tsf_valid',U),('tsf',C.c_ulonglong)]
+-class Join(C.Structure): _fields_ = [('ssid',Ssid),('bssid',Byte*6),('security',U),('ies',P),('ie_size',U)]
+-class Key(C.Structure): _fields_ = [('index',U),('pairwise',U),('remove',U),('peer',Byte*6),('ccmp',Byte*16),('pn',Byte*6),('has_pn',U)]
++class Join(C.Structure): _fields_ = [('ssid',Ssid),('bssid',Byte*6),('security',U),('ies',P),('ie_size',U),('channel',U)]
++class Key(C.Structure): _fields_ = [('index',U),('pairwise',U),('remove',U),('peer',Byte*6),('ccmp',Byte*16),('pn',Byte*6),('has_pn',U),('tkip',U),('mic',Byte*16)]
+ OnBss=C.CFUNCTYPE(None,V,C.POINTER(Bss)); OnScan=C.CFUNCTYPE(None,V,I); OnLink=C.CFUNCTYPE(None,V,I,P,U,U)
+-OnEth=C.CFUNCTYPE(None,V,P,U); OnFault=C.CFUNCTYPE(None,V,I,U)
+-class Callbacks(C.Structure): _fields_=[('ctx',V),('bss',OnBss),('scan',OnScan),('link',OnLink),('ethernet',OnEth),('fault',OnFault)]
++OnEth=C.CFUNCTYPE(None,V,P,U); OnFault=C.CFUNCTYPE(None,V,I,U); OnNote=C.CFUNCTYPE(None,V,U,U,U,U); OnMic=C.CFUNCTYPE(None,V,I)
++class Callbacks(C.Structure): _fields_=[('ctx',V),('bss',OnBss),('scan',OnScan),('link',OnLink),('ethernet',OnEth),('fault',OnFault),('note',OnNote),('mic',OnMic)]
+ 
+ def typed(lib,name,ret,*args):
+     fn=getattr(lib,'mw_'+name); fn.restype=ret; fn.argtypes=args; return fn
+@@ -79,6 +80,7 @@
+         self.commands=[]; self.net=[]; self.keys=[]; self.received=[]; self.links=[]; self.scans=[]; self.bss=[]; self.faults=[]
+         self.mask=bytes(16); self.scanid=0; self.mac=bytes(6); self.error=None; self.corrupt=False; self.drop=False
+         self.flags={}; self.bad_flag=None; self.short_flag=None; self.refused_flag=None
++        self.joins=[]; self.notes=[]; self.mics=[]; self.wsec=None
+         self.ioctl_version=2; self.valid_channels=[1,6,11,36,44,149,6]
+         self.version_reply=None; self.valid_reply=None; self.refused_cmd=None; self.scan_requests=[]; self.passive_scan=1
+         self.ready_ver=4; self.keybytes=bytes(range(16)); self.pn=bytes(range(6)); self.assoc_request=RSN; self.assoc_response=bytes.fromhex('01028284')
+@@ -191,9 +193,12 @@
+                 self.enqueue(0,struct.pack('<4I',cmd,0,flags|1,(-23)&0xffffffff))
+                 return
+             if cmd==263:
+-                if name in ('allmulti','wsec_restrict','rx_unencrypted_eapol'):
+-                    assert len(info)==(4 if name=='allmulti' else 1) and int.from_bytes(info,'little') in (0,1)
++                # The stock driver never writes these two, and a value of one byte is too short for the real firmware.
++                assert name not in ('wsec_restrict','rx_unencrypted_eapol')
++                if name=='allmulti':
++                    assert len(info)==4 and int.from_bytes(info,'little') in (0,1)
+                     self.flags[name]=info
++                if name=='join': self.joined(info[:36]+info[56:],info[36:56])
+                 if name=='event_msgs': self.mask=info
+                 if name=='wpaie': self.wpaie=info
+                 if name=='cur_etheraddr': self.mac=info
+@@ -235,14 +240,19 @@
+             if cmd==217:
+                 assert not flags&2 and payload==struct.pack('<I',64)+bytes(256)
+                 answer=self.valid_reply if self.valid_reply is not None else struct.pack('<I',len(self.valid_channels))+b''.join(struct.pack('<I',ch) for ch in self.valid_channels)
+-            if cmd==26: assert payload[4:4+len(SSID)]==SSID and payload[36:42]==AP
++            if cmd==134: self.wsec=struct.unpack('<I',payload)[0]
++            if cmd==26: self.joined(payload)
+         if not self.drop:
+             self.enqueue(0,struct.pack('<4I',cmd,len(answer),flags,0)+answer)
+-    def air_frame(self,p,protected):
++    def joined(self,p,dwell=None):
++        # p: the parameters of command 26. dwell: what the variable "join" has in front of the address (wlioctl.h wl_extjoin_params).
++        n,count=struct.unpack_from('<I',p)[0],struct.unpack_from('<I',p,44)[0]
++        assert p[4:4+n]==SSID and not any(p[4+n:36]) and p[36:42]==AP and not any(p[42:44]) and count in (0,1) and len(p)==48+2*count
++        if dwell is not None: assert dwell==bytes([255,0,0,0])+struct.pack('<4i',*((16,320,400,-1) if count else (-1,-1,-1,-1)))
++        self.joins.append((26 if dwell is None else 'join',struct.unpack_from('<H',p,48)[0] if count else 0))
++    def air_frame(self,p):
+         group=p[0]&1 and p[:6]!=bytes([255])*6
+         if group and self.flags['allmulti']!=bytes.fromhex('01000000'): return
+-        if not protected and self.flags['wsec_restrict']==bytes([1]):
+-            if p[12:14]!=bytes.fromhex('888e') or self.flags['rx_unencrypted_eapol']!=bytes([1]): return
+         self.enqueue(2,bytes.fromhex('20000000')+p)
+     reassoc=False
+     fixed_req=bytes.fromhex('31040500'); old_ap=bytes.fromhex('021122334455'); fixed_resp=bytes.fromhex('3104000001c0')
+@@ -271,7 +281,7 @@
+         return invoke
+     def interfaces(self):
+         self.bus=Bus(Io(None,CMD52(self.guard(self.direct,-1)),CMD53(self.guard(self.extended,-1))),Enable(self.guard(self.enable,-1)),Delay(lambda _,us:setattr(self,'ms',self.ms+max(1,(us+999)//1000))),Now(lambda _:self.ms))
+-        self.cb=Callbacks(None,OnBss(self.cb_bss),OnScan(lambda _,r:self.scans.append(r)),OnLink(lambda _,up,p,st,reason:self.links.append((up,bytes(p[:6]),st,reason))),OnEth(lambda _,p,n:self.received.append(C.string_at(p,n))),OnFault(lambda _,r,st:self.faults.append((r,st))))
++        self.cb=Callbacks(None,OnBss(self.cb_bss),OnScan(lambda _,r:self.scans.append(r)),OnLink(lambda _,up,p,st,reason:self.links.append((up,bytes(p[:6]),st,reason))),OnEth(lambda _,p,n:self.received.append(C.string_at(p,n))),OnFault(lambda _,r,st:self.faults.append((r,st))),OnNote(lambda _,*note:self.notes.append(note)),OnMic(lambda _,everybody:self.mics.append(everybody)))
+         return self.bus,self.cb
+ 
+ def test_sdio_startup(boot,stop,ctx):
+@@ -626,6 +636,56 @@
+             'negative_cases':'invalid masks, empty intersection, rejected/malformed lists and unsupported firmware ABI did not submit escan'}
+ 
+ 
++def test_join(lib,ctx,boot,stop,service):
++    """How the network is asked for, how that ends, and a router in WPA/WPA2 mixed mode."""
++    join=typed(lib,'join',I,V,C.POINTER(Join)); phase=typed(lib,'phase',U,V); disconnect=typed(lib,'disconnect',I,V)
++    setkey=typed(lib,'set_key',I,V,C.POINTER(Key)); name=Ssid(len(SSID)); name.bytes[:len(SSID)]=SSID
++    to=lambda channel=0,security=0: C.byref(Join(name,array(AP),security,None,0,channel))
++    asked={}
++    # The variable "join" first, command 26 only for a firmware that refuses it; the channel in the firmware's own numbering.
++    for version,low,high in ((2,0x1000,0xd000),(1,0x2b00,0x1b00)):
++        for refused in (None,'join'):
++            card=Card(); card.ioctl_version=version; boot(card,0); card.refused_flag=refused
++            for channel in (6,0,36,255):
++                spec=0 if channel in (0,255) else (low if channel==6 else high)|channel
++                assert join(ctx,to(channel))==0 and phase(ctx)==2 and card.joins[-1]==(26 if refused else 'join',spec)
++                assert join(ctx,to(channel))==-7
++                card.notify(*((0,) if channel else (16,0,1))); assert service(ctx)==0 and card.links[-1]==(1,AP,0,0)
++                assert disconnect(ctx)==0 and card.links[-1]==(0,AP,0,3) and phase(ctx)==1
++            assert len(card.joins)==4 and card.commands.count((1,0))==1 and card.commands.count(('join',263))==4
++            asked[f'numbering {version}, '+('command 26' if refused else 'variable join')]=[hex(spec) for _,spec in card.joins]
++            assert not card.error,card.error
++            stop(ctx,0)
++    # A firmware that does not tell its numbering is asked without a channel.
++    card=Card(); boot(card,0); card.refused_cmd=1; assert join(ctx,to(6))==0 and card.joins==[('join',0)]
++    card.ms+=21000; assert service(ctx)==0 and phase(ctx)==1 and card.links==[(0,AP,0,3)]  # no answer in 20 s
++    card.refused_flag='join'; card.refused_cmd=26; assert join(ctx,to())==-10 and phase(ctx)==1 and len(card.links)==1
++    card.refused_flag=card.refused_cmd=None
++    assert join(ctx,to(6))==0; card.notify(0,3,reason=0); assert service(ctx)==0 and card.links[-1]==(0,AP,3,0)
++    assert join(ctx,to(6,3))==-3 and not card.error; stop(ctx,0)
++
++    card=Card(); boot(card,0); mic=bytes(range(64,80)); nobody=array(bytes(6)); tk,pn=array(card.keybytes),array(card.pn)
++    pair=Key(0,1,0,array(AP),tk,pn,1); group=Key(2,0,0,nobody,tk,pn,1,1,array(mic)); ccmp_group=Key(1,0,0,nobody,tk,pn,1)
++    assert join(ctx,to(6,2))==0 and card.wpaie==MIXED and card.wsec==6
++    card.notify(17,flags=4); assert service(ctx)==0 and not card.mics
++    card.notify(0); assert service(ctx)==0 and setkey(ctx,C.byref(pair))==0 and card.keys[-1][112]==4 and card.keys[-1][4]==16
++    assert setkey(ctx,C.byref(group))==0; key=card.keys[-1]; words=struct.unpack('<41I',key)
++    assert (words[0],words[1],words[28],words[29],words[33])==(2,32,2,2,1) and key[8:40]==card.keybytes+mic and not any(key[40:112])
++    assert key[140:146]==card.pn[2:]+card.pn[:2] and not any(key[146:])
++    written=len(card.keys); pair_tkip=Key(0,1,0,array(AP),tk,pn,1,1,array(mic))
++    for wrong in (pair_tkip,ccmp_group): assert setkey(ctx,C.byref(wrong))==-3
++    assert len(card.keys)==written
++    group.remove=1; assert setkey(ctx,C.byref(group))==0 and not any(card.keys[-1][4:116]); group.remove=0
++    card.notify(17,flags=4); card.notify(17); assert service(ctx)==0 and card.mics==[1,0] and phase(ctx)==3
++    assert (16,17|4<<16,0,0) in card.notes and disconnect(ctx)==0
++    assert join(ctx,to(6,1))==0 and card.wpaie==RSN and card.wsec==4; card.notify(0); assert service(ctx)==0
++    for wrong in (pair_tkip,group): assert setkey(ctx,C.byref(wrong))==-3
++    assert setkey(ctx,C.byref(ccmp_group))==0 and not card.error; stop(ctx,0)
++    return {'mode':'actual C request bytes on the SDIO card model','asked':asked,
++            'mixed_mode_router':{'element':MIXED.hex(),'wsec':6,'group_key':'TKIP, 32 bytes: temporal key, then the check keys for received and for sent frames'},
++            'refused':'TKIP between the router and us, a CCMP group key in mixed mode, a TKIP group key otherwise',
++            'wrong_tkip_check_value':'reported while associated, for everybody and for us'}
++
+ def run():
+     (OUT/'evidence').mkdir(parents=True,exist_ok=True)
+     with tempfile.TemporaryDirectory(prefix='model-',dir=OUT) as tmp:
+@@ -649,9 +709,11 @@
+         directed=Ssid(len(SSID)); directed.bytes[:len(SSID)]=SSID
+         assert scan(ctx,C.byref(directed))==0 and scan(ctx,None)==-7 and not card.scans
+         card.scan_report(); assert service(ctx)==0 and card.scans==[0] and card.bss==[(SSID,AP,36,-55,0x411,100,BSS_IE,0)]
+-        j=Join(directed,array(AP),1,array(RSN),len(RSN)); assert join(ctx,C.byref(j))==0 and phase(ctx)==2 and not card.links
+-        card.notify(16,flags=1); assert service(ctx)==0 and phase(ctx)==2
+-        card.notify(0); assert service(ctx)==0 and card.links==[(1,AP,0,0)]
++        j=Join(directed,array(AP),1,array(RSN),len(RSN),36); assert join(ctx,C.byref(j))==0 and phase(ctx)==2 and not card.links
++        assert card.joins==[('join',0xd024)] and card.wsec==4
++        # Either event is the success, and the other one says nothing new.
++        card.notify(16,flags=1); assert service(ctx)==0 and phase(ctx)==3 and card.links==[(1,AP,0,0)]
++        card.notify(0); assert service(ctx)==0 and phase(ctx)==3 and card.links==[(1,AP,0,0)]
+         a,b=(Byte*512)(),(Byte*512)(); an,bn=U(),U(); assert assoc(ctx,a,512,C.byref(an),b,512,C.byref(bn))==0
+         assert bytes(a[:an.value])==card.assoc_request and bytes(b[:bn.value])==card.assoc_response
+         frames=typed(lib,'assoc_frames',I,V,P,U,C.POINTER(U),P,U,C.POINTER(U),C.POINTER(U)); flag=U()
+@@ -666,12 +728,12 @@
+             key=card.keys[-1]; assert len(key)==164 and key[8:24]==card.keybytes and int.from_bytes(key[112:116],'little')==4
+             assert key[140:144]+key[144:146]==card.pn[2:]+card.pn[:2] and (key[156:162]==AP)==bool(pairwise)
+             k.remove=1; assert setkey(ctx,C.byref(k))==0 and not any(card.keys[-1][8:24])
+-        assert card.flags=={'allmulti':bytes.fromhex('01000000'),'rx_unencrypted_eapol':bytes([1]),'wsec_restrict':bytes([1])}
+-        card.air_frame(eapol(),False); assert service(ctx)==0 and card.received[-1]==eapol()
++        assert card.flags=={'allmulti':bytes.fromhex('01000000')}
++        card.air_frame(eapol()); assert service(ctx)==0 and card.received[-1]==eapol()
+         assert port(ctx,1)==0 and tx(ctx,array(ordinary()),len(ordinary()))==0 and card.net==[eapol(),ordinary()]
+-        old=len(card.received); card.air_frame(ordinary(),False)
++        old=len(card.received)
+         groups=[bytes.fromhex(dest)+MAC+bytes.fromhex('86dd')+bytes(40) for dest in ('3333ff000001','3333000000fb')]
+-        for group in groups: card.air_frame(group,True)
++        for group in groups: card.air_frame(group)
+         assert service(ctx)==0 and card.received[old:]==groups
+         card.enqueue(2,bytes.fromhex('20000000')+ordinary()); assert service(ctx)==0 and card.received[-1]==ordinary()
+         # Header-only window notification, then a two-packet SDPCM glom superframe.
+@@ -685,12 +747,10 @@
+         j.ies=None; j.ie_size=0; assert join(ctx,C.byref(j))==0 and card.wpaie==RSN
+         card.notify(0,3); assert service(ctx)==0 and phase(ctx)==1
+         j.security=0; j.ies=None; j.ie_size=0; assert join(ctx,C.byref(j))==0; card.notify(0,3,reason=7); assert service(ctx)==0 and card.links[-1]==(0,AP,3,7)
+-        assert join(ctx,C.byref(j))==0; card.notify(0); assert service(ctx)==0 and tx(ctx,array(ordinary()),len(ordinary()))==0
+-        assert card.flags['wsec_restrict']==bytes([0]) and card.flags['rx_unencrypted_eapol']==bytes([0])
+-        old=len(card.received); card.air_frame(ordinary(),False); assert service(ctx)==0 and card.received[old:]==[ordinary()]
++        assert join(ctx,C.byref(j))==0 and card.wsec==0; card.notify(0); card.notify(16,flags=1); links=len(card.links)
++        assert service(ctx)==0 and len(card.links)==links+1 and tx(ctx,array(ordinary()),len(ordinary()))==0
++        old=len(card.received); card.air_frame(ordinary()); assert service(ctx)==0 and card.received[old:]==[ordinary()]
+         card.notify(12,reason=8); assert service(ctx)==0 and card.links[-1]==(0,AP,0,8)
+-        card.bad_flag='wsec_restrict'; before=card.commands.count((26,2)); assert join(ctx,C.byref(j))==-4 and card.commands.count((26,2))==before
+-        card.bad_flag=None
+         assert scan(ctx,None)==0; card.ms+=31000; assert service(ctx)==0 and card.scans[-1]==-8
+         card.drop=True; assert scan(ctx,None)==-8 and phase(ctx)==4 and card.faults[-1][0]==-8
+         stop(ctx,0); assert not card.enabled and phase(ctx)==0
+@@ -698,18 +758,19 @@
+         bad=Card(); bad.ready_ver=3; boot(bad,-6,14); assert not bad.enabled
+         bad=Card(); bad.corrupt=True; boot(bad,-4,10); assert not bad.enabled
+         bad=Card(); bad.short_flag='allmulti'; boot(bad,-2,15); assert not bad.enabled
+-        bad=Card(); boot(bad,0); j.security=1
+-        for option in ('rx_unencrypted_eapol','wsec_restrict'):
+-            for mode,expected in [('refused_flag',-10),('short_flag',-2),('bad_flag',-4)]:
+-                setattr(bad,mode,option)
+-                assert join(ctx,C.byref(j))==expected and phase(ctx)==1 and (26,2) not in bad.commands
+-                setattr(bad,mode,None)
++        bad=Card(); bad.bad_flag='allmulti'; boot(bad,-4,15); assert not bad.enabled
++        bad=Card(); boot(bad,0); j.security=1; refused=(-23)&0xffffffff
++        for setting,value in (('refused_flag','wpaie'),('refused_cmd',22),('refused_cmd',134),('refused_flag','wpa_auth')):
++            setattr(bad,setting,value)
++            assert join(ctx,C.byref(j))==-10 and phase(ctx)==1 and not bad.joins
++            named=(263,int.from_bytes(value[:4].encode(),'big')) if setting=='refused_flag' else (value,0)
++            assert bad.notes[-1]==(15,*named,refused); setattr(bad,setting,None)
+         if bad.error: raise bad.error
+         stop(ctx,0); assert not bad.enabled
+         bad=Card(); boot(bad,0); count=bad.d52+bad.d53; stop(ctx,1); assert count==bad.d52+bad.d53 and phase(ctx)==0
+         if card.error: raise card.error
+         startup_results=test_sdio_startup(boot,stop,ctx); ready_results=test_ready(lib)
+-        band_results=test_scan_bands(lib,ctx,boot,stop,service)
++        band_results=test_scan_bands(lib,ctx,boot,stop,service); join_results=test_join(lib,ctx,boot,stop,service)
+         recovery_results=test_rx_recovery(lib,ctx,boot,stop,service)
+         io_error_results=test_rx_io_errors(lib,ctx,boot,stop,service)
+         tx_error_results=test_tx_io_errors(lib,ctx,boot,stop,service)
+@@ -723,13 +784,13 @@
+                 matching_arm=digest
+         return {'mode':'host C through ctypes with synthetic SDIO card, firmware replies and Windows endpoint callbacks',
+                 'portable_sources_sha256':sources,'matching_arm_library_sha256':matching_arm,'model_script_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+-                'sdio_startup_regression':startup_results,'cccr_ready_regression':ready_results,'scan_band_regression':band_results,'rx_recovery_regression':recovery_results,'rx_io_error_regression':io_error_results,'tx_io_error_regression':tx_error_results,
++                'sdio_startup_regression':startup_results,'cccr_ready_regression':ready_results,'scan_band_regression':band_results,'join_regression':join_results,'rx_recovery_regression':recovery_results,'rx_io_error_regression':io_error_results,'tx_io_error_regression':tx_error_results,
+                 'real_device_or_windows_execution':False,'firmware_sha256':hashlib.sha256(code).hexdigest(),'firmware_bytes_written_and_read_back':len(code),
+                 'synthetic_unit_nvram_bytes_read_back':len(patched),'model_cmd52':card.d52,'model_cmd53':card.d53,
+                 'checks':['CIS inherited and mismatch','EROM, CR4, bank-sized TCM, original firmware and calibration exact readback','corrupt firmware readback rejected',
+                           'wrong mailbox version rejected','directed and wildcard scan with asynchronous real-layout v109 BSS/IEs, timeout','firmware-confirmed association and rejection',
+                           'OEM association/reassociation request and response fixed bytes and IEs','80 MHz primary channel, credit exhaustion/release and glom RX','selected WPA2-PSK/CCMP without optional request IEs','WPA2 host-controlled port, EAPOL and ordinary Ethernet in both directions',
+-                          'OEM allmulti LE32, wsec_restrict and rx_unencrypted_eapol byte set/get/readback; firmware refusal, short reply or mismatch prevent association','model forwards IPv6 ND/mDNS-destination multicast, open plaintext and pre-key EAPOL','pairwise/group CCMP install/delete with RX PN','open station, disassociation, command timeout, orderly halt and surprise removal']}
++                          'OEM allmulti LE32 set/get/readback; a refused security setting prevents association','either success event completes an association','model forwards IPv6 ND/mDNS-destination multicast, open plaintext and pre-key EAPOL','pairwise/group CCMP install/delete with RX PN','open station, disassociation, command timeout, orderly halt and surprise removal']}
+ 
+ if __name__=='__main__':
+     report=run(); (OUT/'evidence/model.json').write_text(json.dumps(report,indent=2)+'\n'); print(json.dumps(report,indent=2))
+--- a/wifi/sdbus_io.c
++++ b/wifi/sdbus_io.c
+@@ -32,13 +32,13 @@
+     for(p=list; *p;) {
+         RtlInitUnicodeString(&path,p); p+=path.Length/sizeof(WCHAR)+1;
+         st=IoGetDeviceObjectPointer(&path,FILE_READ_DATA,&file,&device); if(!NT_SUCCESS(st)) break;
+-        req.operation=MW_F2_IDENTIFY; st=call(device,file,&req,&b->cancelled);
+-        if(!NT_SUCCESS(st) || req.result!=MW_OK) { ObDereferenceObject(file); if(NT_SUCCESS(st)) st=STATUS_DEVICE_NOT_READY; break; }
++        req.operation=MW_F2_IDENTIFY; req.gate=NULL; st=call(device,file,&req,&b->cancelled);
++        if(!NT_SUCCESS(st) || req.result!=MW_OK) { mw_gate_drop(req.gate); ObDereferenceObject(file); if(NT_SUCCESS(st)) st=STATUS_DEVICE_NOT_READY; break; }
+         RtlInitUnicodeString(&peer,req.parent);
+         if(RtlEqualUnicodeString(&own,&peer,TRUE)) {
+-            if(b->f2_file) { ObDereferenceObject(file); st=STATUS_OBJECT_NAME_COLLISION; break; }
+-            b->f2_file=file; b->f2_device=device;
+-        } else ObDereferenceObject(file);
++            if(b->f2_file) { mw_gate_drop(req.gate); ObDereferenceObject(file); st=STATUS_OBJECT_NAME_COLLISION; break; }
++            b->f2_file=file; b->f2_device=device; b->gate=req.gate;
++        } else { mw_gate_drop(req.gate); ObDereferenceObject(file); }
+         st=b->f2_file?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;
+     }
+     ExFreePool(list); return st;
+@@ -64,34 +64,38 @@
+     if(NT_SUCCESS(st)) return MW_OK;
+     b->lastStatus=st; b->lastCommand=arg.u.AsULONG; return MW_IO;
+ }
++/* One request, or one run of them, between these two. */
++static BOOLEAN enter(MW_WIN_BUS *b) { return (BOOLEAN)(!InterlockedCompareExchange(&b->cancelled,0,0) && b->gate && ExAcquireRundownProtection(&b->gate->run)); }
++static mw_result leave(MW_WIN_BUS *b,mw_result r) { ExReleaseRundownProtection(&b->gate->run); return r; }
+ static mw_result own(MW_WIN_BUS *b,mw_result r) { if(r) { b->lastStatus=b->f1.lastStatus; b->lastCommand=b->f1.lastCommand; } return r; }
+ static mw_result direct(void *ctx,unsigned fn,int write,mw_u32 addr,mw_u8 *v)
+ {
+-    MW_WIN_BUS *b=ctx; if(InterlockedCompareExchange(&b->cancelled,0,0)) return MW_OFFLINE;
+-    if(!fn && write && addr==6) return *v==2?abort_f2(b):MW_RANGE;
+-    return own(b,mw_sd_direct(&b->f1,fn,write,addr,v));
++    MW_WIN_BUS *b=ctx; if(!enter(b)) return MW_OFFLINE;
++    if(!fn && write && addr==6) return leave(b,*v==2?abort_f2(b):MW_RANGE);
++    return leave(b,own(b,mw_sd_direct(&b->f1,fn,write,addr,v)));
+ }
+ static mw_result extended(void *ctx,unsigned fn,int write,int increment,mw_u32 addr,mw_u8 *data,unsigned n)
+ {
+     MW_WIN_BUS *b=ctx; MW_F2_REQUEST req={0};
+-    if(InterlockedCompareExchange(&b->cancelled,0,0)) return MW_OFFLINE;
+-    if(fn==1) return own(b,mw_sd_extended(&b->f1,fn,write,increment,addr,data,n));
+-    if(fn!=2 || addr!=0x8000 || !n || n>32768 || (!write && increment) || (write && !increment)) return MW_RANGE;
+-    req.operation=MW_F2_FIFO; req.write=!!write; req.increment=!!increment; req.bytes=n; req.buffer=data; return remote(b,&req);
++    if(fn!=1 && (fn!=2 || addr!=0x8000 || !n || n>32768 || (!write && increment) || (write && !increment))) return MW_RANGE;
++    if(!enter(b)) return MW_OFFLINE;
++    if(fn==1) return leave(b,own(b,mw_sd_extended(&b->f1,fn,write,increment,addr,data,n)));
++    req.operation=MW_F2_FIFO; req.write=!!write; req.increment=!!increment; req.bytes=n; req.buffer=data; return leave(b,remote(b,&req));
+ }
+ static mw_result enable(void *ctx,unsigned fn,int enabled)
+ {
+     MW_WIN_BUS *b=ctx; MW_F2_REQUEST req={0};
+-    if(InterlockedCompareExchange(&b->cancelled,0,0)) return MW_OFFLINE;
+-    if(fn==1) return own(b,mw_sd_enable(&b->f1,enabled));
+-    if(fn!=2) return MW_RANGE; req.operation=MW_F2_ENABLE; req.write=!!enabled; return remote(b,&req);
++    if(fn!=1 && fn!=2) return MW_RANGE;
++    if(!enter(b)) return MW_OFFLINE;
++    if(fn==1) return leave(b,own(b,mw_sd_enable(&b->f1,enabled)));
++    req.operation=MW_F2_ENABLE; req.write=!!enabled; return leave(b,remote(b,&req));
+ }
+ NTSTATUS mw_win_open(MW_WIN_BUS *b,PDEVICE_OBJECT pdo,PDEVICE_OBJECT lower,struct mw_transport *out)
+ {
+     NTSTATUS st; if(!b || !pdo || !lower || !out || KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_PARAMETER;
+     if(b->f2_file || b->f1.bus.Context) return STATUS_INVALID_DEVICE_STATE;
+     if(InterlockedCompareExchange(&b->cancelled,0,0)) return STATUS_CANCELLED;
+-    st=sibling(b,pdo); if(NT_SUCCESS(st)) st=mw_sd_open(&b->f1,pdo,lower,1);
++    st=sibling(b,pdo); if(NT_SUCCESS(st)) { if(!enter(b)) st=STATUS_DEVICE_NOT_READY; else { st=mw_sd_open(&b->f1,pdo,lower,1); (void)leave(b,MW_OK); } }
+     if(!NT_SUCCESS(st)) { mw_win_close(b); b->lastStatus=st; return st; }
+     out->io.context=b; out->io.direct=direct; out->io.extended=extended; out->enable=enable;
+     out->now_ms=mw_sd_now; out->delay_us=mw_sd_delay; b->lastStatus=STATUS_SUCCESS; return STATUS_SUCCESS;
+@@ -99,5 +103,5 @@
+ void mw_win_cancel(MW_WIN_BUS *b) { InterlockedExchange(&b->cancelled,1); }
+ void mw_win_close(MW_WIN_BUS *b)
+ {
+-    mw_sd_close(&b->f1); if(b->f2_file) ObDereferenceObject(b->f2_file); b->f2_file=NULL; b->f2_device=NULL;
++    mw_sd_close(&b->f1); if(b->f2_file) ObDereferenceObject(b->f2_file); b->f2_file=NULL; b->f2_device=NULL; mw_gate_drop(b->gate); b->gate=NULL;
+ }
+--- a/wifi/sdbus_io.h
++++ b/wifi/sdbus_io.h
+@@ -8,6 +8,7 @@
+     volatile LONG cancelled;
+     PFILE_OBJECT f2_file;
+     PDEVICE_OBJECT f2_device;
++    MW_GATE *gate; /* of the sibling, with a reference */
+     NTSTATUS lastStatus; ULONG lastCommand; /* of either function, as in MW_SD_FN */
+ } MW_WIN_BUS;
+ NTSTATUS mw_win_open(MW_WIN_BUS *, PDEVICE_OBJECT f1_pdo, PDEVICE_OBJECT lower_target,
+--- a/wifi/sdbus_ops.c
++++ b/wifi/sdbus_ops.c
+@@ -109,6 +109,12 @@
+     RtlInitUnicodeString(&value,name); (void)ZwSetValueKey(key,&value,0,type,(PVOID)data,size); ZwClose(key);
+ }
+ void mw_sd_note32(PDEVICE_OBJECT pdo,PCWSTR name,ULONG value) { mw_sd_note(pdo,name,REG_DWORD,&value,sizeof(value)); }
++MW_GATE *mw_gate_new(void)
++{
++    MW_GATE *g=ExAllocatePoolWithTag(NonPagedPoolNx,sizeof(*g),'4wcM'); if(!g) return NULL;
++    g->users=1; ExInitializeRundownProtection(&g->run); ExWaitForRundownProtectionRelease(&g->run); return g;
++}
++void mw_gate_drop(MW_GATE *g) { if(g && !InterlockedDecrement(&g->users)) ExFreePoolWithTag(g,'4wcM'); }
+ void mw_sd_close(MW_SD_FN *s)
+ { if(s->bus.InterfaceDereference) s->bus.InterfaceDereference(s->bus.Context); RtlZeroMemory(s,sizeof(*s)); }
+ NTSTATUS mw_sd_open(MW_SD_FN *s,PDEVICE_OBJECT pdo,PDEVICE_OBJECT lower,UCHAR expected)
+--- a/wifi/sdbus_ops.h
++++ b/wifi/sdbus_ops.h
+@@ -25,7 +25,13 @@
+ #define MW_F2_ENABLE 2
+ #define MW_F2_FIFO 3
+ #define MW_PARENT_CHARS 256
+-typedef struct { ULONG size,operation,write,increment,bytes; mw_result result; NTSTATUS busStatus; ULONG busCommand; mw_u8 *buffer;
++/* sdport has one request object per slot. When it switches a function's power it sends commands of its own through that object, and
++   a request of ours that is still on its way then finishes twice. F2 owns this gate, open only while F2 has power; F1 passes
++   it for every request. Both drivers hold it by a reference, neither calls code of the other. */
++typedef struct { EX_RUNDOWN_REF run; volatile LONG users; } MW_GATE;
++MW_GATE *mw_gate_new(void); /* closed */
++void mw_gate_drop(MW_GATE *);
++typedef struct { ULONG size,operation,write,increment,bytes; mw_result result; NTSTATUS busStatus; ULONG busCommand; mw_u8 *buffer; MW_GATE *gate;
+                  WCHAR parent[MW_PARENT_CHARS]; } MW_F2_REQUEST;
+ NTSTATUS mw_sd_parent(PDEVICE_OBJECT,WCHAR parent[MW_PARENT_CHARS]);
+ #endif
+--- a/wifi-ndis/adapter.c
++++ b/wifi-ndis/adapter.c
+@@ -17,11 +17,47 @@
+ static void wake(STA *s){KeSetEvent(&s->wake,IO_NO_INCREMENT,FALSE);}
+ NDIS_STATUS StaStatus(mw_result r){switch(r){case MW_OK:return NDIS_STATUS_SUCCESS;case MW_NO_CREDIT:return NDIS_STATUS_RESOURCES;case MW_BUSY:return NDIS_STATUS_MEDIA_BUSY;case MW_OFFLINE:return NDIS_STATUS_ADAPTER_NOT_READY;case MW_RANGE:case MW_FORMAT:return NDIS_STATUS_INVALID_DATA;case MW_UNSUPPORTED:return NDIS_STATUS_NOT_SUPPORTED;default:return NDIS_STATUS_FAILURE;}}
+ #include "address.h"
++/* ---- the record: what Windows asked, what it was told and what the firmware answered, with the time ----
++   The device's registry key keeps the last four runs of the driver, MochaTrail0 to 3, the first rows of a run and then its latest ones. It is written
++   at most once a second and always in full length, so that the registry does not grow. */
++#define TRAIL_FIRST 160u
++#define TRAIL_ROWS 800u
++static struct { ULONG magic,run,total,clock[2],now,sent,received,unsent,dropped,row[TRAIL_ROWS][5]; } trail;
++static ULONG kept;
++void StaTrail(ULONG kind,ULONG a,ULONG b,ULONG c)
++{
++ ULONG n=(ULONG)InterlockedIncrement((volatile LONG*)&trail.total)-1,*row=trail.row[n<TRAIL_FIRST?n:TRAIL_FIRST+(n-TRAIL_FIRST)%(TRAIL_ROWS-TRAIL_FIRST)];
++ row[0]=mw_sd_now(NULL);row[1]=kind;row[2]=a;row[3]=b;row[4]=c;
++}
++static ULONG count_run(PDEVICE_OBJECT pdo)
++{
++ HANDLE key;UNICODE_STRING name;ULONG run=0,got;struct {KEY_VALUE_PARTIAL_INFORMATION info;ULONG room;} v;
++ if(NT_SUCCESS(IoOpenDeviceRegistryKey(pdo,PLUGPLAY_REGKEY_DEVICE,KEY_QUERY_VALUE,&key))){
++  RtlInitUnicodeString(&name,L"MochaTrailRun");
++  if(NT_SUCCESS(ZwQueryValueKey(key,&name,KeyValuePartialInformation,&v,sizeof(v),&got))&&v.info.Type==REG_DWORD&&v.info.DataLength==4)CP(&run,v.info.Data,4);
++  ZwClose(key);
++ }
++ mw_sd_note32(pdo,L"MochaTrailRun",++run);return run;
++}
++static void keep_trail(STA *s,BOOLEAN last)
++{
++ static ULONGLONG next;static WCHAR name[]=L"MochaTrail0";ULONGLONG time=KeQueryInterruptTime();LARGE_INTEGER clock;
++ if(kept==trail.total||(!last&&time<next)||!s->pdo)return;
++ if(!trail.magic){trail.magic='1TWM';trail.run=count_run(s->pdo);name[10]=(WCHAR)(L'0'+(trail.run&3));}
++ kept=trail.total;next=time+10000000;KeQuerySystemTime(&clock);trail.clock[0]=clock.LowPart;trail.clock[1]=(ULONG)clock.HighPart;trail.now=mw_sd_now(NULL);
++ trail.sent=(ULONG)s->txOk;trail.received=(ULONG)s->rxOk;trail.unsent=(ULONG)s->txFail;trail.dropped=(ULONG)s->rxDrop;
++ mw_sd_note(s->pdo,name,REG_BINARY,&trail,sizeof(trail));
++}
+ /* The device's registry key keeps how the last start ended: step 1 is the bus (an NTSTATUS), the others an mw_result.
+    The retry once a second writes only a change. */
+ static void note(STA *s, ULONG step, LONG result, ULONG firmware)
+ {
+- if (s->notedStep == step && s->notedResult == result) return;
++ BOOLEAN same = s->notedStep == step && s->notedResult == result;
++ if (step != 1 || !same) {
++  StaTrail(TRAIL_START, step, (ULONG)result, firmware);
++  if (result) StaTrail(TRAIL_BUS, (ULONG)s->bus.lastStatus, s->bus.lastCommand, 0);
++ }
++ if (same) return;
+  s->notedStep = step; s->notedResult = result;
+  mw_sd_note32(s->pdo, L"MochaStartStep", step); mw_sd_note32(s->pdo, L"MochaStartResult", (ULONG)result);
+  mw_sd_note32(s->pdo, L"MochaBusStatus", (ULONG)s->bus.lastStatus); mw_sd_note32(s->pdo, L"MochaBusCommand", s->bus.lastCommand);
+@@ -66,15 +102,32 @@
+  ULONG step = mw_start_step(s->fm, &firmware);
+  note(s, step, result, firmware);
+  s->radioPresent = result == MW_OK;
+- if (s->radioPresent) InterlockedExchange(&s->hw, 1);
+  s->radioStatus = StaStatus(result);
++ if (s->radioPresent) {
++  InterlockedExchange(&s->hw, 1);
++  return s->radioStatus;
++ }
++ /* mw_start() has switched the chip off and reported a fault, which ends here: what Windows asks for meanwhile waits for the next start. */
++ s->fault = 0;
++ mw_stop(s->fm, TRUE);
++ mw_win_close(&s->bus);
++ if (s->restarts < STA_RESTARTS) {
++  s->restarts++;
++  s->retryStart = TRUE;
++  s->retryAfter = KeQueryInterruptTime() + (10000000ull << s->restarts);
++  return NDIS_STATUS_ADAPTER_NOT_READY;
++ }
+  return s->radioStatus;
+ }
+ static void STACallComplete(STA *s,PNET_BUFFER_LIST n,NDIS_STATUS st,ULONG flags){NET_BUFFER_LIST_STATUS(n)=st;NdisMSendNetBufferListsComplete(s->handle,n,flags);}
++/* The router sends the last but one message of the handshake, Windows answers it and hands out the keys, and either can come
++   first. The answer has to leave in the clear, so a key waits for it and then a moment more, while the chip sends it (the stock
++   driver looks every 10 ms: dhd_wait_pend8021x()). */
++static BOOLEAN sta_key_oid(PNDIS_OID_REQUEST r){NDIS_OID id=r->DATA.SET_INFORMATION.Oid;return r->RequestType==NdisRequestSetInformation&&(id==OID_DOT11_CIPHER_KEY_MAPPING_KEY||id==OID_DOT11_CIPHER_DEFAULT_KEY);}
+ static void worker(void *context){
+  STA *s=context;LARGE_INTEGER delay;KIRQL irq;
+- for(;;){PNDIS_OID_REQUEST oid;PNET_BUFFER_LIST tx;BOOLEAN stopping;
+-  KeAcquireSpinLock(&s->lock,&irq);oid=s->oid;s->oid=NULL;tx=s->txHead;if(tx){s->txHead=NET_BUFFER_LIST_NEXT_NBL(tx);NET_BUFFER_LIST_NEXT_NBL(tx)=NULL;if(!s->txHead)s->txTail=NULL;s->txN--;}stopping=(BOOLEAN)(s->stop!=0);KeReleaseSpinLock(&s->lock,irq);
++ for(;;){PNDIS_OID_REQUEST oid;PNET_BUFFER_LIST tx;BOOLEAN stopping,held;
++  KeAcquireSpinLock(&s->lock,&irq);oid=s->oid;held=(BOOLEAN)(oid&&sta_key_oid(oid)&&s->linked&&!s->paused&&!s->stop&&!s->removed&&KeQueryInterruptTime()<s->owed);if(held)oid=NULL;else s->oid=NULL;tx=s->txHead;if(tx){s->txHead=NET_BUFFER_LIST_NEXT_NBL(tx);NET_BUFFER_LIST_NEXT_NBL(tx)=NULL;if(!s->txHead)s->txTail=NULL;s->txN--;}stopping=(BOOLEAN)(s->stop!=0);KeReleaseSpinLock(&s->lock,irq);
+   if(oid){NDIS_STATUS status=stopping||s->removed?NDIS_STATUS_REQUEST_ABORTED:StaOidWork(s,oid);NdisMOidRequestComplete(s->handle,oid,status);}
+   if(s->ready&&!stopping&&!s->removed){
+    if(s->retryStart&&!s->paused&&s->swOn&&s->power==NdisDeviceStateD0&&KeQueryInterruptTime()>=s->retryAfter){NDIS_STATUS st=StaPower(s,TRUE);if(st==NDIS_STATUS_SUCCESS){StaRadioState(s);StaLinkState(s);}}
+@@ -82,16 +135,18 @@
+   }
+   if(tx){NDIS_STATUS status=stopping||s->removed?NDIS_STATUS_REQUEST_ABORTED:s->paused?NDIS_STATUS_PAUSED:StaTransmit(s,tx);STACallComplete(s,tx,status,0);}
+   if(s->ready&&s->hw&&!stopping&&!s->removed){mw_result rc=mw_service(s->fm);if(rc&&!s->fault)s->fault=rc;StaWorkEvents(s);}
+-  KeAcquireSpinLock(&s->lock,&irq);BOOLEAN idle=(s->txHead==NULL&&s->oid==NULL);if(s->paused&&idle)KeSetEvent(&s->drained,IO_NO_INCREMENT,FALSE);KeReleaseSpinLock(&s->lock,irq);
+-  if(stopping&&idle)break;if(idle){delay.QuadPart=s->hw?-100000:-1000000;KeWaitForSingleObject(&s->wake,Executive,KernelMode,FALSE,s->ready&&(s->hw||(s->retryStart&&!s->paused))&&!s->removed?&delay:NULL);}
++  KeAcquireSpinLock(&s->lock,&irq);if(held&&!s->owed)held=FALSE;BOOLEAN idle=(s->txHead==NULL&&(s->oid==NULL||held));if(s->paused&&idle&&!s->oid)KeSetEvent(&s->drained,IO_NO_INCREMENT,FALSE);KeReleaseSpinLock(&s->lock,irq);
++  if(!s->removed)keep_trail(s,FALSE);
++  if(s->removed)KeSetEvent(&s->quiet,IO_NO_INCREMENT,FALSE); /* nothing below uses the bus any more */
++  if(stopping&&idle)break;if(idle){delay.QuadPart=s->hw?-100000:-1000000;KeWaitForSingleObject(&s->wake,Executive,KernelMode,FALSE,s->ready&&(s->hw||(s->retryStart&&!s->paused)||kept!=trail.total)&&!s->removed?&delay:NULL);}
+  }
+  StaPower(s,FALSE);PsTerminateSystemThread(STATUS_SUCCESS);
+ }
+-static void destroy(STA *s){if(s->thread){InterlockedExchange(&s->stop,1);wake(s);ZwWaitForSingleObject(s->thread,FALSE,NULL);ZwClose(s->thread);}if(s->rxPool)NdisFreeNetBufferListPool(s->rxPool);
++static void destroy(STA *s){if(s->thread){InterlockedExchange(&s->stop,1);wake(s);ZwWaitForSingleObject(s->thread,FALSE,NULL);ZwClose(s->thread);StaTrail(TRAIL_HALT,(ULONG)s->removed,0,0);if(!s->removed)keep_trail(s,TRUE);}if(s->rxPool)NdisFreeNetBufferListPool(s->rxPool);
+  if(s->fm){RtlSecureZeroMemory(s->fm,mw_fullmac_bytes());ExFreePoolWithTag(s->fm,STA_TAG);}if(s->nvram)ExFreePoolWithTag(s->nvram,STA_TAG);ExFreePoolWithTag(s,STA_TAG);}
+ static NDIS_STATUS StaInitialize(NDIS_HANDLE h,NDIS_HANDLE ctx,PNDIS_MINIPORT_INIT_PARAMETERS params){
+- UNREFERENCED_PARAMETER(ctx);UNREFERENCED_PARAMETER(params);STA *s=ExAllocatePoolWithTag(NonPagedPoolNx,sizeof(*s),STA_TAG);if(!s)return NDIS_STATUS_RESOURCES;Z(s);s->handle=h;s->paused=1;s->swOn=TRUE;s->power=NdisDeviceStateD0;s->lookahead=1500;s->retryStart=TRUE;
+- StaConfigReset(s);KeInitializeSpinLock(&s->lock);KeInitializeEvent(&s->wake,SynchronizationEvent,FALSE);KeInitializeEvent(&s->drained,NotificationEvent,FALSE);
++ UNREFERENCED_PARAMETER(ctx);UNREFERENCED_PARAMETER(params);STA *s=ExAllocatePoolWithTag(NonPagedPoolNx,sizeof(*s),STA_TAG);if(!s)return NDIS_STATUS_RESOURCES;Z(s);StaTrail(TRAIL_INIT,0,0,0);s->handle=h;s->paused=1;s->swOn=TRUE;s->power=NdisDeviceStateD0;s->lookahead=1500;s->retryStart=TRUE;
++ StaConfigReset(s);KeInitializeSpinLock(&s->lock);KeInitializeEvent(&s->wake,SynchronizationEvent,FALSE);KeInitializeEvent(&s->drained,NotificationEvent,FALSE);KeInitializeEvent(&s->quiet,NotificationEvent,FALSE);
+  NDIS_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES a={0};HDR(&a,NDIS_OBJECT_TYPE_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES,2,NDIS_SIZEOF_MINIPORT_ADAPTER_REGISTRATION_ATTRIBUTES_REVISION_2);
+  a.MiniportAdapterContext=s;a.InterfaceType=NdisInterfacePNPBus;a.AttributeFlags=NDIS_MINIPORT_ATTRIBUTES_HARDWARE_DEVICE|NDIS_MINIPORT_ATTRIBUTES_NDIS_WDM|NDIS_MINIPORT_ATTRIBUTES_SURPRISE_REMOVE_OK|NDIS_MINIPORT_ATTRIBUTES_NO_HALT_ON_SUSPEND;
+  NDIS_STATUS st=NdisMSetMiniportAttributes(h,(PNDIS_MINIPORT_ADAPTER_ATTRIBUTES)&a);if(st!=NDIS_STATUS_SUCCESS)goto failed;
+@@ -106,8 +161,8 @@
+ failed:destroy(s);return st;
+ }
+ static void StaHalt(NDIS_HANDLE c,NDIS_HALT_ACTION action){STA *s=c;if(action==NdisHaltDeviceSurpriseRemoved){InterlockedExchange(&s->removed,1);mw_win_cancel(&s->bus);}destroy(s);}
+-static NDIS_STATUS StaPause(NDIS_HANDLE c,PNDIS_MINIPORT_PAUSE_PARAMETERS p){STA *s=c;KIRQL irq;UNREFERENCED_PARAMETER(p);KeAcquireSpinLock(&s->lock,&irq);KeClearEvent(&s->drained);s->paused=1;KeReleaseSpinLock(&s->lock,irq);wake(s);KeWaitForSingleObject(&s->drained,Executive,KernelMode,FALSE,NULL);return NDIS_STATUS_SUCCESS;}
+-static NDIS_STATUS StaRestart(NDIS_HANDLE c,PNDIS_MINIPORT_RESTART_PARAMETERS p){STA *s=c;UNREFERENCED_PARAMETER(p);InterlockedExchange(&s->paused,0);wake(s);return NDIS_STATUS_SUCCESS;}
++static NDIS_STATUS StaPause(NDIS_HANDLE c,PNDIS_MINIPORT_PAUSE_PARAMETERS p){STA *s=c;KIRQL irq;UNREFERENCED_PARAMETER(p);StaTrail(TRAIL_PAUSE,0,0,0);KeAcquireSpinLock(&s->lock,&irq);KeClearEvent(&s->drained);s->paused=1;KeReleaseSpinLock(&s->lock,irq);wake(s);KeWaitForSingleObject(&s->drained,Executive,KernelMode,FALSE,NULL);return NDIS_STATUS_SUCCESS;}
++static NDIS_STATUS StaRestart(NDIS_HANDLE c,PNDIS_MINIPORT_RESTART_PARAMETERS p){STA *s=c;UNREFERENCED_PARAMETER(p);StaTrail(TRAIL_RESTART,0,0,0);InterlockedExchange(&s->paused,0);wake(s);return NDIS_STATUS_SUCCESS;}
+ static NDIS_STATUS StaRequest(NDIS_HANDLE c,PNDIS_OID_REQUEST r){STA *s=c;KIRQL irq;if(r->PortNumber!=NDIS_DEFAULT_PORT_NUMBER)return NDIS_STATUS_INVALID_PORT;NDIS_STATUS st=NDIS_STATUS_PENDING;
+  KeAcquireSpinLock(&s->lock,&irq);if(s->stop||s->removed)st=NDIS_STATUS_ADAPTER_REMOVED;else if(s->oid)st=NDIS_STATUS_RESOURCES;else s->oid=r;KeReleaseSpinLock(&s->lock,irq);wake(s);return st;}
+ static void StaCancelOid(NDIS_HANDLE c,PVOID id){STA *s=c;KIRQL irq;PNDIS_OID_REQUEST r=NULL;KeAcquireSpinLock(&s->lock,&irq);if(s->oid&&s->oid->RequestId==id){r=s->oid;s->oid=NULL;}KeReleaseSpinLock(&s->lock,irq);if(r)NdisMOidRequestComplete(s->handle,r,NDIS_STATUS_REQUEST_ABORTED);}
+@@ -118,7 +173,9 @@
+ /* Every receive is a synchronous NDIS_RECEIVE_FLAGS_RESOURCES indication. */
+ static void StaReturn(NDIS_HANDLE c,PNET_BUFFER_LIST n,ULONG f){UNREFERENCED_PARAMETER(c);UNREFERENCED_PARAMETER(n);UNREFERENCED_PARAMETER(f);}
+ static void StaPnp(NDIS_HANDLE c,PNET_DEVICE_PNP_EVENT p){STA *s=c;if(p->DevicePnPEvent==NdisDevicePnPEventSurpriseRemoved){InterlockedExchange(&s->removed,1);mw_win_cancel(&s->bus);wake(s);}}
+-static void StaShutdown(NDIS_HANDLE c,NDIS_SHUTDOWN_ACTION action){STA *s=c;(void)action;InterlockedExchange(&s->removed,1);InterlockedExchange(&s->bus.cancelled,1);}
++static void StaShutdown(NDIS_HANDLE c,NDIS_SHUTDOWN_ACTION action){STA *s=c;InterlockedExchange(&s->removed,1);InterlockedExchange(&s->bus.cancelled,1);
++ /* The card loses its power next. A request still on its way has to end first; after a crash nothing may wait. */
++ if(action==NdisShutdownPowerOff&&s->thread&&KeGetCurrentIrql()==PASSIVE_LEVEL){LARGE_INTEGER limit;limit.QuadPart=-50000000;wake(s);KeWaitForSingleObject(&s->quiet,Executive,KernelMode,FALSE,&limit);}}
+ static void StaUnload(PDRIVER_OBJECT o){UNREFERENCED_PARAMETER(o);NdisMDeregisterMiniportDriver(driver);}
+ NTSTATUS DriverEntry(PDRIVER_OBJECT o,PUNICODE_STRING path){NDIS_MINIPORT_DRIVER_CHARACTERISTICS d={0};HDR(&d,NDIS_OBJECT_TYPE_MINIPORT_DRIVER_CHARACTERISTICS,2,NDIS_SIZEOF_MINIPORT_DRIVER_CHARACTERISTICS_REVISION_2);
+  d.MajorNdisVersion=6;d.MinorNdisVersion=30;d.MajorDriverVersion=1;d.Flags=NDIS_WDM_DRIVER;d.InitializeHandlerEx=StaInitialize;d.HaltHandlerEx=StaHalt;d.PauseHandler=StaPause;d.RestartHandler=StaRestart;d.OidRequestHandler=StaRequest;d.CancelOidRequestHandler=StaCancelOid;d.SendNetBufferListsHandler=StaSend;d.CancelSendHandler=StaCancelSend;d.ReturnNetBufferListsHandler=StaReturn;d.DevicePnPEventNotifyHandler=StaPnp;d.ShutdownHandlerEx=StaShutdown;d.UnloadHandler=StaUnload;
+--- a/wifi-ndis/attrs.c
++++ b/wifi-ndis/attrs.c
+@@ -1,11 +1,14 @@
+ #include "sta.h"
+-DOT11_AUTH_CIPHER_PAIR StaPairs[2]={{DOT11_AUTH_ALGO_80211_OPEN,DOT11_CIPHER_ALGO_NONE},{DOT11_AUTH_ALGO_RSNA_PSK,DOT11_CIPHER_ALGO_CCMP}};
++/* All three for what a router sends to everybody, the first two for everything else. */
++DOT11_AUTH_CIPHER_PAIR StaPairs[3]={{DOT11_AUTH_ALGO_80211_OPEN,DOT11_CIPHER_ALGO_NONE},{DOT11_AUTH_ALGO_RSNA_PSK,DOT11_CIPHER_ALGO_CCMP},{DOT11_AUTH_ALGO_RSNA_PSK,DOT11_CIPHER_ALGO_TKIP}};
+ const UCHAR StaRates[12]={2,4,11,22,12,18,24,36,48,72,96,108};
+ const UCHAR StaZero[6]={0}, StaBroadcast[6]={255,255,255,255,255,255};
++/* An authentication algorithm and its default ciphers. */
++void StaCiphers(STA_CONFIG *c,ULONG auth){BOOLEAN psk=auth==DOT11_AUTH_ALGO_RSNA_PSK;c->auth=auth;c->uc=c->mc[0]=psk?DOT11_CIPHER_ALGO_CCMP:DOT11_CIPHER_ALGO_NONE;c->mc[1]=DOT11_CIPHER_ALGO_TKIP;c->mcN=psk?2:1;}
+ void StaConfigReset(STA *s){
+  STA_CONFIG *c=&s->cfg; Z(c);c->autoconfig=DOT11_PHY_AUTO_CONFIG_ENABLED_FLAG|DOT11_MAC_AUTO_CONFIG_ENABLED_FLAG;
+- c->desiredPhy=DOT11_PHY_ID_ANY;c->bssType=dot11_BSS_type_infrastructure;c->auth=StaPairs[0].AuthAlgoId;
+- c->uc=c->mc=DOT11_CIPHER_ALGO_NONE;c->unreachable=2000;CP(c->target,StaBroadcast,6);CP(c->assocTarget,StaBroadcast,6);
++ c->desiredPhy=DOT11_PHY_ID_ANY;c->bssType=dot11_BSS_type_infrastructure;StaCiphers(c,DOT11_AUTH_ALGO_80211_OPEN);
++ c->unreachable=2000;CP(c->target,StaBroadcast,6);CP(c->assocTarget,StaBroadcast,6);
+ }
+ void StaCaps(DOT11_EXTSTA_CAPABILITY *p){Z(p);DOT_HDR(p);p->uScanSSIDListSize=p->uDesiredBSSIDListSize=p->uDesiredSSIDListSize=1;
+  p->uExcludedMacAddressListSize=STA_MAX_EXCLUDE;p->uPrivacyExemptionListSize=STA_MAX_EXEMPT;p->uKeyMappingTableSize=1;p->uDefaultKeyTableSize=4;}
+@@ -37,7 +40,7 @@
+   n.OpModeCapability=DOT11_OPERATION_MODE_EXTENSIBLE_STATION;n.NumOfTXBuffers=STA_MAX_TX;n.NumOfRXBuffers=1;n.NumSupportedPhys=STA_PHY_COUNT;n.SupportedPhyAttributes=phys;n.ExtSTAAttributes=&e;
+   HDR(&e,NDIS_OBJECT_TYPE_DEFAULT,3,RTL_SIZEOF_THROUGH_FIELD(DOT11_EXTSTA_ATTRIBUTES,pInfraSupportedMcastMgmtAlgoPairs));
+   e.uDesiredBSSIDListSize=e.uScanSSIDListSize=e.uDesiredSSIDListSize=1;e.uExcludedMacAddressListSize=STA_MAX_EXCLUDE;e.uPrivacyExemptionListSize=STA_MAX_EXEMPT;e.uKeyMappingTableSize=1;e.uDefaultKeyTableSize=4;
+-  e.uInfraNumSupportedUcastAlgoPairs=e.uInfraNumSupportedMcastAlgoPairs=NUM(StaPairs);e.pInfraSupportedUcastAlgoPairs=e.pInfraSupportedMcastAlgoPairs=StaPairs;
++  e.uInfraNumSupportedUcastAlgoPairs=2;e.uInfraNumSupportedMcastAlgoPairs=3;e.pInfraSupportedUcastAlgoPairs=e.pInfraSupportedMcastAlgoPairs=StaPairs;
+   status=NdisMSetMiniportAttributes(s->handle,(PNDIS_MINIPORT_ADAPTER_ATTRIBUTES)&n);
+  }
+  ExFreePoolWithTag(phys,STA_TAG);return status;
+--- a/wifi-ndis/frames.c
++++ b/wifi-ndis/frames.c
+@@ -5,7 +5,19 @@
+ unsigned sta_frequency(unsigned c){if(c>=1&&c<=13)return 2407+5*c;if(c==14)return 2484;if(c>=32&&c<=177)return 5000+5*c;return 0;}
+ int sta_eapol(const unsigned char *eth,unsigned n){return n>=14 && eth[12]==0x88 && eth[13]==0x8e;}
+ static unsigned le(const unsigned char *p){return p[0]+256u*p[1];}
+-int sta_rsn_ccmp(const unsigned char *p,unsigned n){static const unsigned char ccmp[]={0,15,172,4},psk[]={0,15,172,2};if(!sta_ies(p,n))return 0;while(n){unsigned k=p[1];if(p[0]==48){const unsigned char *v=p+2;unsigned m,count,i;int pair=0,auth=0;if(k<8||le(v)!=1||!eq(v+2,ccmp,4))return 0;count=le(v+6);v+=8;m=k-8;if(count>m/4)return 0;for(i=0;i<count;i++,v+=4,m-=4)if(eq(v,ccmp,4))pair=1;if(m<2)return 0;count=le(v);v+=2;m-=2;if(count>m/4)return 0;for(i=0;i<count;i++,v+=4,m-=4)if(eq(v,psk,4))auth=1;return pair&&auth;}p+=k+2;n-=k+2;}return 0;}
++int sta_rsn_ccmp(const unsigned char *p,unsigned n){static const unsigned char ccmp[]={0,15,172,4},psk[]={0,15,172,2};if(!sta_ies(p,n))return 0;while(n){unsigned k=p[1];if(p[0]==48){const unsigned char *v=p+2;unsigned m,count,i;int pair=0,auth=0;int group;if(k<8||le(v)!=1||!eq(v+2,ccmp,3)||(v[5]!=4&&v[5]!=2))return 0;group=v[5];count=le(v+6);v+=8;m=k-8;if(count>m/4)return 0;for(i=0;i<count;i++,v+=4,m-=4)if(eq(v,ccmp,4))pair=1;if(m<2)return 0;count=le(v);v+=2;m-=2;if(count>m/4)return 0;for(i=0;i<count;i++,v+=4,m-=4)if(eq(v,psk,4))auth=1;return pair&&auth?group:0;}p+=k+2;n-=k+2;}return 0;}
++unsigned sta_rsn_kinds(const unsigned char *p,unsigned n)
++{
++ if(!sta_ies(p,n))return 0;
++ for(;n;n-=p[1]+2,p+=p[1]+2){
++  const unsigned char *v=p+2;unsigned m=p[1],kinds,part,i;
++  if(p[0]!=48||m<8)continue;
++  kinds=v[5];v+=6;m-=6;
++  for(part=8;part<=16&&m>=2;part+=8){unsigned count=le(v);v+=2;m-=2;for(i=0;i<count&&m>=4;i++,v+=4,m-=4)if(v[3]>=1&&v[3]<=8)kinds|=1u<<(part+v[3]-1);}
++  return m?kinds|(unsigned)v[0]<<24:kinds;
++ }
++ return 0;
++}
+ /* Reject management/control, DS-to-DS, fragmented, A-MSDU, HTC and spoofed SA/BSSID. */
+ unsigned sta_to_eth(unsigned char *out,const unsigned char *w,unsigned n,const unsigned char mac[6],const unsigned char ap[6]){
+  if(n<32||n>STA_WIFI_MAX||(w[0]!=0x08&&w[0]!=0x88)||(w[1]&0x87)!=1||(w[22]&15)||!eq(w+4,ap,6)||!eq(w+10,mac,6))return 0;
+--- a/wifi-ndis/frames.h
++++ b/wifi-ndis/frames.h
+@@ -8,5 +8,8 @@
+ unsigned sta_to_eth(unsigned char *out,const unsigned char *wifi,unsigned n,const unsigned char mac[6],const unsigned char ap[6]);
+ unsigned sta_from_eth(unsigned char *out,const unsigned char *eth,unsigned n,const unsigned char ap[6],unsigned seq);
+ int sta_eapol(const unsigned char *eth,unsigned n);
++/* WPA2-Personal with CCMP between the router and us: the cipher of what it sends to everybody, 4 (CCMP) or 2 (TKIP). 0: anything else. */
+ int sta_rsn_ccmp(const unsigned char *ies,unsigned n);
++/* For the record: group cipher, pairwise ciphers (bit 0: type 1 ...), key managements, capabilities; a byte each. 0: no such element. */
++unsigned sta_rsn_kinds(const unsigned char *ies,unsigned n);
+ #endif
+--- a/wifi-ndis/model.py
++++ b/wifi-ndis/model.py
+@@ -215,7 +215,7 @@
+         typ='DOT11_CIPHER_KEY_MAPPING_KEY_VALUE';mapping=bytearray(d[typ+'.ucKey']+len(ccmp));mapping[d[typ+'.PeerMacAddr']:d[typ+'.PeerMacAddr']+6]=ap;struct.pack_into('<I',mapping,d[typ+'.AlgorithmId'],d['DOT11_CIPHER_ALGO_CCMP']);struct.pack_into('<I',mapping,d[typ+'.Direction'],d['DOT11_DIR_BOTH']);struct.pack_into('<H',mapping,d[typ+'.usKeyLength'],len(ccmp));mapping[-len(ccmp):]=ccmp
+         typ='DOT11_BYTE_ARRAY';total=d[typ+'.ucBuffer']+len(mapping);k=self.alloc(total);self.header(k,typ);self.wfield(k,typ,'uNumOfBytes',len(mapping));self.u.mem_write(self.field(k,typ,'ucBuffer'),bytes(mapping));assert self.request('DOT11_CIPHER_KEY_MAPPING_KEY',k,total)==0
+         typ='DOT11_CIPHER_DEFAULT_KEY_VALUE';total=d[typ+'.ucKey']+len(ccmp);k=self.alloc(total);self.header(k,typ);self.wfield(k,typ,'uKeyIndex',2);self.wfield(k,typ,'AlgorithmId',d['DOT11_CIPHER_ALGO_CCMP']);self.wfield(k,typ,'usKeyLength',len(ccmp),2);self.u.mem_write(self.field(k,typ,'ucKey'),bytes(ccmp));assert self.request('DOT11_CIPHER_DEFAULT_KEY',k,total)==0
+-        assert self.keys==[(1,0,key),(0,2,key)];assert self.request('DOT11_PORT_STATE_NOTIFICATION',port,d['DOT11_PORT_STATE_NOTIFICATION'])==0 and self.port==[0,1]
++        assert self.keys==[(1,0,key),(0,2,key)] and self.port==[0,1];assert self.request('DOT11_PORT_STATE_NOTIFICATION',port,d['DOT11_PORT_STATE_NOTIFICATION'])==0 and self.port==[0,1,1]
+         status,eth=send(b'\x08\x00');assert status==0 and self.sent[-1]==eth
+         callback('ethernet',self.alloc(incoming),len(incoming));w=self.received[-1];assert w[:2]==b'\x08\x02' and w[4:10]==station and w[10:16]==ap and w[16:22]==other and w[30:]==incoming[12:]
+         callback('link',0,self.alloc(ap),0,3);self.call('StaWorkEvents',s);assert send(b'\x08\x00')[0]!=0 and any(code==d['NDIS_STATUS_DOT11_DISASSOCIATION'] for code,_,_ in self.events)
+--- a/wifi-ndis/oids.c
++++ b/wifi-ndis/oids.c
+@@ -54,8 +54,8 @@
+  case OID_DOT11_SUPPORTED_COUNTRY_OR_REGION_STRING:return LIST(io,DOT11_COUNTRY_OR_REGION_STRING_LIST,CountryOrRegionStrings,NULL,0);
+  case OID_DOT11_DESIRED_BSS_TYPE:return number(io,c->bssType);case OID_DOT11_DESIRED_BSSID_LIST:return LIST(io,DOT11_BSSID_LIST,BSSIDs,c->target,1);case OID_DOT11_EXCLUDED_MAC_ADDRESS_LIST:return LIST(io,DOT11_MAC_ADDRESS_LIST,MacAddrs,c->excluded,c->excludedN);
+  case OID_DOT11_DESIRED_SSID_LIST:{DOT11_SSID id={0};id.uSSIDLength=c->ssid.length;CP(id.ucSSID,c->ssid.bytes,id.uSSIDLength);return LIST(io,DOT11_SSID_LIST,SSIDs,&id,1);}
+- case OID_DOT11_ENABLED_AUTHENTICATION_ALGORITHM:return LIST(io,DOT11_AUTH_ALGORITHM_LIST,AlgorithmIds,&c->auth,1);case OID_DOT11_ENABLED_UNICAST_CIPHER_ALGORITHM:return LIST(io,DOT11_CIPHER_ALGORITHM_LIST,AlgorithmIds,&c->uc,1);case OID_DOT11_ENABLED_MULTICAST_CIPHER_ALGORITHM:return LIST(io,DOT11_CIPHER_ALGORITHM_LIST,AlgorithmIds,&c->mc,1);
+- case OID_DOT11_SUPPORTED_MULTICAST_ALGORITHM_PAIR:case OID_DOT11_SUPPORTED_UNICAST_ALGORITHM_PAIR:return LIST(io,DOT11_AUTH_CIPHER_PAIR_LIST,AuthCipherPairs,StaPairs,2);
++ case OID_DOT11_ENABLED_AUTHENTICATION_ALGORITHM:return LIST(io,DOT11_AUTH_ALGORITHM_LIST,AlgorithmIds,&c->auth,1);case OID_DOT11_ENABLED_UNICAST_CIPHER_ALGORITHM:return LIST(io,DOT11_CIPHER_ALGORITHM_LIST,AlgorithmIds,&c->uc,1);case OID_DOT11_ENABLED_MULTICAST_CIPHER_ALGORITHM:return LIST(io,DOT11_CIPHER_ALGORITHM_LIST,AlgorithmIds,c->mc,c->mcN);
++ case OID_DOT11_SUPPORTED_MULTICAST_ALGORITHM_PAIR:case OID_DOT11_SUPPORTED_UNICAST_ALGORITHM_PAIR:return LIST(io,DOT11_AUTH_CIPHER_PAIR_LIST,AuthCipherPairs,StaPairs,io->oid==OID_DOT11_SUPPORTED_MULTICAST_ALGORITHM_PAIR?3:2);
+  case OID_DOT11_PRIVACY_EXEMPTION_LIST:return LIST(io,DOT11_PRIVACY_EXEMPTION_LIST,PrivacyExemptionEntries,c->exempt,c->exemptN);case OID_DOT11_CIPHER_DEFAULT_KEY_ID:return number(io,c->keyIndex);
+  case OID_DOT11_ENUM_BSS_LIST:return enum_bss(s,io);
+  case OID_DOT11_ENUM_ASSOCIATION_INFO:{DOT11_ASSOCIATION_INFO_EX a={0};if(s->linked){CP(a.PeerMacAddress,s->peer.mac,6);CP(a.BSSID,s->peer.mac,6);a.usCapabilityInformation=(USHORT)s->peer.cap;a.dot11AssociationState=dot11_assoc_state_auth_assoc;a.dot11PowerMode=dot11_power_mode_active;a.liAssociationUpTime.QuadPart=KeQueryInterruptTime()-s->linkTime;a.ullNumOfRxPacketSuccesses=s->rxOk;a.ullNumOfTxPacketSuccesses=s->txOk;}return LIST(io,DOT11_ASSOCIATION_INFO_LIST,dot11AssocInfo,&a,s->linked?1:0);}
+@@ -92,46 +92,58 @@
+  }
+  struct mw_ssid ssid={0};if(p.uNumOfdot11SSIDs){DOT11_SSID id;CP(&id,v+p.udot11SSIDsOffset,sizeof(id));if(id.uSSIDLength>32)return NDIS_STATUS_INVALID_DATA;ssid.length=id.uSSIDLength;CP(ssid.bytes,id.ucSSID,ssid.length);}
+  s->observedN=0;s->scanBands=bands;s->scanPassive=type==dot11_scan_type_passive;s->scanSsid=ssid;CP(s->scanBssid,p.dot11BSSID,6);s->scanId=io->id;s->scanTime=KeQueryInterruptTime();s->scanning=TRUE;s->scanCmd=1;io->read=io->in;return NDIS_STATUS_SUCCESS;}
+-static NDIS_STATUS key_data(STA *s,struct mw_key *key,const UCHAR *p,ULONG n){NDIS_STATUS st=NDIS_STATUS_INVALID_DATA;if(!s->linked||s->cfg.auth!=DOT11_AUTH_ALGO_RSNA_PSK)return NDIS_STATUS_INVALID_STATE;
+- if(!key->remove){const ULONG start=FIELD_OFFSET(DOT11_KEY_ALGO_CCMP,ucCCMPKey);if(n<start+16)return NDIS_STATUS_INVALID_DATA;ULONG len;CP(&len,p+FIELD_OFFSET(DOT11_KEY_ALGO_CCMP,ulCCMPKeyLength),4);if(len!=16)return NDIS_STATUS_INVALID_DATA;CP(key->ccmp,p+start,16);CP(key->receive_pn,p,6);key->has_pn=1;}
+- st=StaStatus(mw_set_key(s->fm,key));if(st==NDIS_STATUS_SUCCESS&&key->pairwise){s->pairKey=!key->remove;if(key->remove){s->authorized=FALSE;mw_set_port(s->fm,0);}}RtlSecureZeroMemory(key,sizeof(*key));return st;}
+-static NDIS_STATUS set_key(STA *s,IO *io){if(io->oid==OID_DOT11_CIPHER_DEFAULT_KEY){const ULONG h=FIELD_OFFSET(DOT11_CIPHER_DEFAULT_KEY_VALUE,ucKey);if(io->in<h)return need(io,h);if(!header(io,sizeof(DOT11_CIPHER_DEFAULT_KEY_VALUE)))return NDIS_STATUS_INVALID_DATA;DOT11_CIPHER_DEFAULT_KEY_VALUE val={0};CP(&val,io->buf,h);if(!extent(io->in,h,val.usKeyLength,1)||val.uKeyIndex>3||val.AlgorithmId!=DOT11_CIPHER_ALGO_CCMP)return NDIS_STATUS_INVALID_DATA;struct mw_key k={0};k.index=val.uKeyIndex;k.remove=val.bDelete;io->read=h+val.usKeyLength;return key_data(s,&k,io->buf+h,val.usKeyLength);}
++static NDIS_STATUS key_data(STA *s,struct mw_key *key,const UCHAR *p,ULONG n){NDIS_STATUS st=NDIS_STATUS_INVALID_DATA;if(!s->linked&&key->remove)return NDIS_STATUS_SUCCESS; /* no key outlives its link, and what is gone may be deleted again */
++ if(!s->linked||s->cfg.auth!=DOT11_AUTH_ALGO_RSNA_PSK)return NDIS_STATUS_INVALID_STATE;
++ if(!key->remove&&key->tkip){const ULONG start=FIELD_OFFSET(DOT11_KEY_ALGO_TKIP_MIC,ucTKIPMICKeys);if(n<start+32)return NDIS_STATUS_INVALID_DATA;ULONG len,mic;CP(&len,p+FIELD_OFFSET(DOT11_KEY_ALGO_TKIP_MIC,ulTKIPKeyLength),4);CP(&mic,p+FIELD_OFFSET(DOT11_KEY_ALGO_TKIP_MIC,ulMICKeyLength),4);if(len!=16||mic!=16)return NDIS_STATUS_INVALID_DATA;
++  CP(key->ccmp,p+start,16);CP(key->mic,p+start+16,16);CP(key->receive_pn,p,6);key->has_pn=1;}
++ else if(!key->remove){const ULONG start=FIELD_OFFSET(DOT11_KEY_ALGO_CCMP,ucCCMPKey);if(n<start+16)return NDIS_STATUS_INVALID_DATA;ULONG len;CP(&len,p+FIELD_OFFSET(DOT11_KEY_ALGO_CCMP,ulCCMPKeyLength),4);if(len!=16)return NDIS_STATUS_INVALID_DATA;CP(key->ccmp,p+start,16);CP(key->receive_pn,p,6);key->has_pn=1;}
++ mw_result rc=mw_set_key(s->fm,key);if(rc==MW_FIRMWARE&&key->remove)rc=MW_OK;st=StaStatus(rc); /* the same for a key the firmware does not have */
++ /* OID_DOT11_PORT_STATE_NOTIFICATION is optional, and 15035 does not send it for a password network: Windows opens its own
++    port as soon as the pairwise key was accepted (nwifi.sys), and so does this side. */
++ if(st==NDIS_STATUS_SUCCESS&&!key->pairwise&&!key->remove)s->groupIndex=key->index;
++ if(st==NDIS_STATUS_SUCCESS&&key->pairwise){s->pairKey=!key->remove;if(key->remove){s->authorized=FALSE;mw_set_port(s->fm,0);}else if(mw_set_port(s->fm,1)==MW_OK)s->authorized=TRUE;}
++ RtlSecureZeroMemory(key,sizeof(*key));return st;}
++static NDIS_STATUS set_key(STA *s,IO *io){if(io->oid==OID_DOT11_CIPHER_DEFAULT_KEY){const ULONG h=FIELD_OFFSET(DOT11_CIPHER_DEFAULT_KEY_VALUE,ucKey);if(io->in<h)return need(io,h);if(!header(io,sizeof(DOT11_CIPHER_DEFAULT_KEY_VALUE)))return NDIS_STATUS_INVALID_DATA;DOT11_CIPHER_DEFAULT_KEY_VALUE val={0};CP(&val,io->buf,h);if(val.bDelete)val.usKeyLength=0;if(!extent(io->in,h,val.usKeyLength,1)||val.uKeyIndex>3||(!val.bDelete&&(!s->group||(ULONG)val.AlgorithmId!=s->group)))return NDIS_STATUS_INVALID_DATA;struct mw_key k={0};k.index=val.uKeyIndex;k.remove=val.bDelete;k.tkip=!k.remove&&val.AlgorithmId==DOT11_CIPHER_ALGO_TKIP;io->read=h+val.usKeyLength;return key_data(s,&k,io->buf+h,val.usKeyLength);}
+  const ULONG h=FIELD_OFFSET(DOT11_BYTE_ARRAY,ucBuffer),kh=FIELD_OFFSET(DOT11_CIPHER_KEY_MAPPING_KEY_VALUE,ucKey);if(io->in<h)return need(io,h);if(!header(io,sizeof(DOT11_BYTE_ARRAY)))return NDIS_STATUS_INVALID_DATA;DOT11_BYTE_ARRAY arr={0};CP(&arr,io->buf,h);if(!extent(io->in,h,arr.uNumOfBytes,1)||arr.uNumOfBytes<kh)return NDIS_STATUS_INVALID_DATA;
+- DOT11_CIPHER_KEY_MAPPING_KEY_VALUE v={0};CP(&v,io->buf+h,kh);if(v.Direction!=DOT11_DIR_BOTH||v.AlgorithmId!=DOT11_CIPHER_ALGO_CCMP||!EQ(v.PeerMacAddr,s->peer.mac,6)||kh+v.usKeyLength!=arr.uNumOfBytes)return NDIS_STATUS_INVALID_DATA;
++ DOT11_CIPHER_KEY_MAPPING_KEY_VALUE v={0};CP(&v,io->buf+h,kh);if(v.Direction!=DOT11_DIR_BOTH||(!v.bDelete&&(v.AlgorithmId!=DOT11_CIPHER_ALGO_CCMP||!EQ(v.PeerMacAddr,s->peer.mac,6)||kh+v.usKeyLength!=arr.uNumOfBytes)))return NDIS_STATUS_INVALID_DATA;
++ if(v.bDelete&&!EQ(v.PeerMacAddr,s->peer.mac,6)){io->read=h+arr.uNumOfBytes;return NDIS_STATUS_SUCCESS;}
+  struct mw_key key={0};key.pairwise=1;key.remove=v.bDelete;CP(key.peer,v.PeerMacAddr,6);io->read=h+arr.uNumOfBytes;return key_data(s,&key,io->buf+h+kh,v.usKeyLength);}
+ static NDIS_STATUS set_list(STA *s,IO *io){STA_CONFIG *c=&s->cfg;ULONG n=0,maxCount=1,stride,base,obj;
+  switch(io->oid){case OID_DOT11_DESIRED_SSID_LIST:obj=sizeof(DOT11_SSID_LIST);base=FIELD_OFFSET(DOT11_SSID_LIST,SSIDs);stride=sizeof(DOT11_SSID);break;
+  case OID_DOT11_DESIRED_BSSID_LIST:case OID_DOT11_EXCLUDED_MAC_ADDRESS_LIST:obj=sizeof(DOT11_MAC_ADDRESS_LIST);base=FIELD_OFFSET(DOT11_MAC_ADDRESS_LIST,MacAddrs);stride=6;maxCount=io->oid==OID_DOT11_DESIRED_BSSID_LIST?1:STA_MAX_EXCLUDE;break;
+  case OID_DOT11_PRIVACY_EXEMPTION_LIST:obj=sizeof(DOT11_PRIVACY_EXEMPTION_LIST);base=FIELD_OFFSET(DOT11_PRIVACY_EXEMPTION_LIST,PrivacyExemptionEntries);stride=sizeof(DOT11_PRIVACY_EXEMPTION);maxCount=STA_MAX_EXEMPT;break;
+- default:obj=sizeof(DOT11_AUTH_ALGORITHM_LIST);base=FIELD_OFFSET(DOT11_AUTH_ALGORITHM_LIST,AlgorithmIds);stride=4;break;}
++ default:obj=sizeof(DOT11_AUTH_ALGORITHM_LIST);base=FIELD_OFFSET(DOT11_AUTH_ALGORITHM_LIST,AlgorithmIds);stride=4;if(io->oid==OID_DOT11_ENABLED_MULTICAST_CIPHER_ALGORITHM)maxCount=2;break;}
+  NDIS_STATUS st=input_list(io,obj,base,stride,maxCount,&n);if(st!=NDIS_STATUS_SUCCESS)return st;UCHAR *v=io->buf+base;ULONG val=0;if(n&&stride==4)CP(&val,v,4);
+  if((s->linked||s->joining)&&io->oid!=OID_DOT11_PRIVACY_EXEMPTION_LIST&&io->oid!=OID_DOT11_EXCLUDED_MAC_ADDRESS_LIST)return NDIS_STATUS_INVALID_STATE;
+  switch(io->oid){case OID_DOT11_DESIRED_SSID_LIST:{DOT11_SSID id={0};if(n)CP(&id,v,sizeof(id));if(id.uSSIDLength>32)return NDIS_STATUS_INVALID_DATA;c->ssid.length=id.uSSIDLength;CP(c->ssid.bytes,id.ucSSID,id.uSSIDLength);break;}
+  case OID_DOT11_DESIRED_BSSID_LIST:if(n&&!EQ(v,StaBroadcast,6)&&((v[0]&1)||EQ(v,StaZero,6)))return NDIS_STATUS_INVALID_DATA;CP(c->target,n?v:StaBroadcast,6);break;
+  case OID_DOT11_EXCLUDED_MAC_ADDRESS_LIST:CP(c->excluded,v,n*6);c->excludedN=n;if(s->linked){for(unsigned i=0;i<n;i++)if(EQ(c->excluded[i],s->peer.mac,6)||EQ(c->excluded[i],StaBroadcast,6)){s->disconnecting=TRUE;return StaStatus(mw_disconnect(s->fm));}}break;
+  case OID_DOT11_DESIRED_PHY_LIST:if(n!=1||(val!=DOT11_PHY_ID_ANY&&val>=STA_PHY_COUNT))return NDIS_STATUS_INVALID_DATA;c->desiredPhy=val;break;
+- case OID_DOT11_ENABLED_AUTHENTICATION_ALGORITHM:if(n!=1||(val!=DOT11_AUTH_ALGO_80211_OPEN&&val!=DOT11_AUTH_ALGO_RSNA_PSK))return NDIS_STATUS_INVALID_DATA;c->auth=val;break;
+- case OID_DOT11_ENABLED_UNICAST_CIPHER_ALGORITHM:case OID_DOT11_ENABLED_MULTICAST_CIPHER_ALGORITHM:if(n!=1||(val!=DOT11_CIPHER_ALGO_NONE&&val!=DOT11_CIPHER_ALGO_CCMP))return NDIS_STATUS_INVALID_DATA;if(io->oid==OID_DOT11_ENABLED_UNICAST_CIPHER_ALGORITHM)c->uc=val;else c->mc=val;break;
++ case OID_DOT11_ENABLED_AUTHENTICATION_ALGORITHM:if(n!=1||(val!=DOT11_AUTH_ALGO_80211_OPEN&&val!=DOT11_AUTH_ALGO_RSNA_PSK))return NDIS_STATUS_INVALID_DATA;StaCiphers(c,val);break;
++ case OID_DOT11_ENABLED_UNICAST_CIPHER_ALGORITHM:if(n!=1||(val!=DOT11_CIPHER_ALGO_NONE&&val!=DOT11_CIPHER_ALGO_CCMP))return NDIS_STATUS_INVALID_DATA;c->uc=val;break;
++ case OID_DOT11_ENABLED_MULTICAST_CIPHER_ALGORITHM:{ULONG list[2]={0};if(!n)return NDIS_STATUS_INVALID_DATA;CP(list,v,n*4);for(ULONG i=0;i<n;i++)if(list[i]!=DOT11_CIPHER_ALGO_NONE&&list[i]!=DOT11_CIPHER_ALGO_CCMP&&list[i]!=DOT11_CIPHER_ALGO_TKIP)return NDIS_STATUS_INVALID_DATA;CP(c->mc,list,sizeof(list));c->mcN=n;break;}
+  case OID_DOT11_PRIVACY_EXEMPTION_LIST:{for(ULONG i=0;i<n;i++){DOT11_PRIVACY_EXEMPTION e;CP(&e,v+i*stride,sizeof(e));if(e.usEtherType!=0x888e&&e.usEtherType!=0x8e88)return NDIS_STATUS_NOT_SUPPORTED;if(e.usExemptionActionType>DOT11_EXEMPT_ON_KEY_MAPPING_KEY_UNAVAILABLE||e.usExemptionPacketType<1||e.usExemptionPacketType>3)return NDIS_STATUS_INVALID_DATA;}CP(c->exempt,v,n*stride);c->exemptN=n;break;}
+  default:return NDIS_STATUS_NOT_SUPPORTED;}return NDIS_STATUS_SUCCESS;}
++static BOOLEAN ciphers_fit(const STA_CONFIG *c){BOOLEAN psk=c->auth==DOT11_AUTH_ALGO_RSNA_PSK;if(c->uc!=(ULONG)(psk?DOT11_CIPHER_ALGO_CCMP:DOT11_CIPHER_ALGO_NONE))return FALSE;
++ for(ULONG i=0;i<c->mcN;i++)if((c->mc[i]!=DOT11_CIPHER_ALGO_NONE)!=psk)return FALSE;return TRUE;}
+ static NDIS_STATUS set(STA *s,IO *io){STA_CONFIG *c=&s->cfg;ULONG val=0;if(io->in>=4)CP(&val,io->buf,4);BOOLEAN b=io->in?io->buf[0]:FALSE;
+  switch(io->oid){case OID_DOT11_SCAN_REQUEST:return scan_request(s,io);case OID_DOT11_FLUSH_BSS_LIST:s->bssN=s->visibleN=s->observedN=0;return NDIS_STATUS_SUCCESS;
+- case OID_DOT11_CONNECT_REQUEST:if(!s->hw||!s->swOn)return NDIS_STATUS_DOT11_POWER_STATE_INVALID;if(s->scanning||s->joining||s->linked)return NDIS_STATUS_INVALID_STATE;if(!c->ssid.length||c->uc!=c->mc||!((c->auth==DOT11_AUTH_ALGO_80211_OPEN&&c->uc==DOT11_CIPHER_ALGO_NONE)||(c->auth==DOT11_AUTH_ALGO_RSNA_PSK&&c->uc==DOT11_CIPHER_ALGO_CCMP)))return NDIS_STATUS_INVALID_DATA;s->joining=TRUE;s->joinCmd=1;return NDIS_STATUS_SUCCESS;
+- case OID_DOT11_DISCONNECT_REQUEST:if(!s->hw)return NDIS_STATUS_ADAPTER_NOT_READY;if(!s->linked&&!s->joining)return NDIS_STATUS_INVALID_STATE;s->disconnecting=TRUE;{NDIS_STATUS st=StaStatus(mw_disconnect(s->fm));if(st!=NDIS_STATUS_SUCCESS)s->disconnecting=FALSE;return st;}
++ case OID_DOT11_CONNECT_REQUEST:if(!s->hw||!s->swOn)return NDIS_STATUS_DOT11_POWER_STATE_INVALID;if(s->joining||s->linked)return NDIS_STATUS_INVALID_STATE;if(!c->ssid.length||!ciphers_fit(c))return NDIS_STATUS_INVALID_DATA;s->joining=TRUE;s->sought=FALSE;s->joinCmd=1;return NDIS_STATUS_SUCCESS;
++ case OID_DOT11_DISCONNECT_REQUEST:if(!s->hw)return NDIS_STATUS_ADAPTER_NOT_READY;if(!s->linked&&!s->joining)return NDIS_STATUS_INVALID_STATE;if(s->seeking){StaLinkEnd(s,DOT11_ASSOC_STATUS_CANCELLED);return NDIS_STATUS_SUCCESS;}s->disconnecting=TRUE;{NDIS_STATUS st=StaStatus(mw_disconnect(s->fm));if(st!=NDIS_STATUS_SUCCESS)s->disconnecting=FALSE;return st;}
+  case OID_DOT11_CIPHER_DEFAULT_KEY:case OID_DOT11_CIPHER_KEY_MAPPING_KEY:return set_key(s,io);
+  case OID_DOT11_PORT_STATE_NOTIFICATION:{if(io->in<sizeof(DOT11_PORT_STATE_NOTIFICATION))return need(io,sizeof(DOT11_PORT_STATE_NOTIFICATION));DOT11_PORT_STATE_NOTIFICATION p;CP(&p,io->buf,sizeof(p));if(!header(io,sizeof(p))||!s->linked||!EQ(p.PeerMac,s->peer.mac,6)||p.bOpen>1)return NDIS_STATUS_INVALID_DATA;if(p.bOpen&&c->auth==DOT11_AUTH_ALGO_RSNA_PSK&&!s->pairKey)return NDIS_STATUS_INVALID_STATE;NDIS_STATUS st=StaStatus(mw_set_port(s->fm,p.bOpen));if(st==NDIS_STATUS_SUCCESS)s->authorized=p.bOpen;io->read=sizeof(p);return st;}
+  case OID_DOT11_DESIRED_SSID_LIST:case OID_DOT11_DESIRED_BSSID_LIST:case OID_DOT11_EXCLUDED_MAC_ADDRESS_LIST:case OID_DOT11_ENABLED_AUTHENTICATION_ALGORITHM:case OID_DOT11_ENABLED_UNICAST_CIPHER_ALGORITHM:case OID_DOT11_ENABLED_MULTICAST_CIPHER_ALGORITHM:case OID_DOT11_DESIRED_PHY_LIST:case OID_DOT11_PRIVACY_EXEMPTION_LIST:return set_list(s,io);
+  case OID_DOT11_ASSOCIATION_PARAMS:{if(io->in<sizeof(DOT11_ASSOCIATION_PARAMS))return need(io,sizeof(DOT11_ASSOCIATION_PARAMS));DOT11_ASSOCIATION_PARAMS p;CP(&p,io->buf,sizeof(p));if(!header(io,sizeof(p))||p.uAssocRequestIEsLength>sizeof(c->ie)||!extent(io->in,p.uAssocRequestIEsOffset,p.uAssocRequestIEsLength,1)||(p.uAssocRequestIEsLength&&p.uAssocRequestIEsOffset<sizeof(p))||!sta_ies(io->buf+p.uAssocRequestIEsOffset,p.uAssocRequestIEsLength))return NDIS_STATUS_INVALID_DATA;if(s->joining||s->linked)return NDIS_STATUS_INVALID_STATE;CP(c->assocTarget,p.BSSID,6);c->ieLen=p.uAssocRequestIEsLength;CP(c->ie,io->buf+p.uAssocRequestIEsOffset,c->ieLen);io->read=io->in;return NDIS_STATUS_SUCCESS;}
+- case OID_DOT11_MULTICAST_LIST:if(io->in%6||io->in>sizeof(s->mcast))return NDIS_STATUS_MULTICAST_FULL;for(ULONG i=0;i<io->in;i+=6)if(!(io->buf[i]&1))return NDIS_STATUS_INVALID_DATA;CP(s->mcast,io->buf,io->in);s->mcastN=io->in/6;io->read=io->in;return NDIS_STATUS_SUCCESS;
++ case OID_802_3_MULTICAST_LIST:case OID_DOT11_MULTICAST_LIST:if(io->in%6||io->in>sizeof(s->mcast))return NDIS_STATUS_MULTICAST_FULL;for(ULONG i=0;i<io->in;i+=6)if(!(io->buf[i]&1))return NDIS_STATUS_INVALID_DATA;CP(s->mcast,io->buf,io->in);s->mcastN=io->in/6;io->read=io->in;return NDIS_STATUS_SUCCESS;
+  case OID_DOT11_NIC_POWER_STATE:case OID_DOT11_SAFE_MODE_ENABLED:case OID_DOT11_HIDDEN_NETWORK_ENABLED:case OID_DOT11_EXCLUDE_UNENCRYPTED:case OID_DOT11_UNICAST_USE_GROUP_ENABLED:case OID_DOT11_MEDIA_STREAMING_ENABLED:
+-  if(!io->in)return need(io,1);if(b>1)return NDIS_STATUS_INVALID_DATA;io->read=1;if(io->oid==OID_DOT11_NIC_POWER_STATE){if(s->swOn==b&&(!b||s->hw||s->power!=NdisDeviceStateD0))return NDIS_STATUS_SUCCESS;NDIS_STATUS st=StaPower(s,b&&s->power==NdisDeviceStateD0);if(st==NDIS_STATUS_ADAPTER_NOT_READY&&s->retryStart)st=NDIS_STATUS_SUCCESS;if(st==NDIS_STATUS_SUCCESS){s->swOn=b;StaRadioState(s);}return st;}
++  if(!io->in)return need(io,1);if(b>1)return NDIS_STATUS_INVALID_DATA;io->read=1;if(io->oid==OID_DOT11_NIC_POWER_STATE){if(s->swOn==b&&(!b||s->hw||s->power!=NdisDeviceStateD0))return NDIS_STATUS_SUCCESS;s->restarts=0;NDIS_STATUS st=StaPower(s,b&&s->power==NdisDeviceStateD0);if(st==NDIS_STATUS_ADAPTER_NOT_READY&&s->retryStart)st=NDIS_STATUS_SUCCESS;if(st==NDIS_STATUS_SUCCESS){s->swOn=b;StaRadioState(s);}return st;}
+   if(io->oid==OID_DOT11_EXCLUDE_UNENCRYPTED){c->excludeUnenc=b;return NDIS_STATUS_SUCCESS;}if(io->oid==OID_DOT11_HIDDEN_NETWORK_ENABLED){c->hidden=b;return NDIS_STATUS_SUCCESS;}if(io->oid==OID_DOT11_MEDIA_STREAMING_ENABLED){if(b)return NDIS_STATUS_NOT_SUPPORTED;c->stream=b;return NDIS_STATUS_SUCCESS;}return b?NDIS_STATUS_NOT_SUPPORTED:NDIS_STATUS_SUCCESS;
+  case OID_DOT11_CURRENT_OPERATION_MODE:{DOT11_CURRENT_OPERATION_MODE p;if(io->in<sizeof(p))return need(io,sizeof(p));CP(&p,io->buf,sizeof(p));io->read=sizeof(p);return p.uCurrentOpMode==DOT11_OPERATION_MODE_EXTENSIBLE_STATION?NDIS_STATUS_SUCCESS:NDIS_STATUS_NOT_SUPPORTED;}
+  case OID_DOT11_IBSS_PARAMS:return NDIS_STATUS_NOT_SUPPORTED;
+  default:break;}
+  if(io->in<4)return need(io,4);io->read=4;switch(io->oid){
+  case OID_DOT11_CURRENT_PACKET_FILTER:if(val&~STA_DOT_FILTERS)return NDIS_STATUS_NOT_SUPPORTED;s->filter=ndis_filter(val);break;
+- case OID_GEN_CURRENT_PACKET_FILTER:if(val&~STA_FILTERS)return NDIS_STATUS_NOT_SUPPORTED;s->filter=val;break;
++ case OID_GEN_CURRENT_PACKET_FILTER:if(val&~(STA_FILTERS|STA_MANAGEMENT))return NDIS_STATUS_NOT_SUPPORTED;s->filter=val;break;
+  case OID_GEN_CURRENT_LOOKAHEAD:if(val>1500)return NDIS_STATUS_INVALID_DATA;s->lookahead=val;break;
+  case OID_DOT11_AUTO_CONFIG_ENABLED:if(val&~3u)return NDIS_STATUS_INVALID_DATA;c->autoconfig=val;break;
+  case OID_DOT11_DESIRED_BSS_TYPE:if(val!=dot11_BSS_type_infrastructure&&val!=dot11_BSS_type_any)return NDIS_STATUS_NOT_SUPPORTED;c->bssType=val;break;
+@@ -151,10 +163,30 @@
+ static NDIS_STATUS method(STA *s,IO *io){if(io->oid==OID_DOT11_ENUM_BSS_LIST)return enum_bss(s,io);if(io->oid!=OID_DOT11_RESET_REQUEST)return NDIS_STATUS_NOT_SUPPORTED;
+  DOT11_RESET_REQUEST p;if(io->in<sizeof(p))return need(io,sizeof(p));if(io->out<sizeof(DOT11_STATUS_INDICATION)){io->needed=sizeof(DOT11_STATUS_INDICATION);return NDIS_STATUS_BUFFER_TOO_SHORT;}CP(&p,io->buf,sizeof(p));if(p.dot11ResetType<dot11_reset_type_phy||p.dot11ResetType>dot11_reset_type_phy_and_mac||(!EQ(p.dot11MacAddress,StaZero,6)&&!EQ(p.dot11MacAddress,s->mac,6)))return NDIS_STATUS_INVALID_DATA;
+  /* A reset flushes pending firmware operations and keys before restoring the requested power state. */
+- StaStopOps(s,DOT11_ASSOC_STATUS_DISASSOCIATED_BY_RESET);StaPower(s,FALSE);if(p.bSetDefaultMIB&&p.dot11ResetType!=dot11_reset_type_phy)StaConfigReset(s);s->bssN=s->visibleN=s->observedN=0;DOT11_STATUS_INDICATION confirmation={DOT11_STATUS_RESET_CONFIRM,NDIS_STATUS_SUCCESS};if(s->swOn&&s->power==NdisDeviceStateD0)confirmation.ndisStatus=StaPower(s,TRUE);io->read=sizeof(p);return put(io,&confirmation,sizeof(confirmation));}
+-NDIS_STATUS StaOidWork(STA *s,PNDIS_OID_REQUEST r){IO io={0};NDIS_STATUS st;io.id=r->RequestId;switch(r->RequestType){
++ StaStopOps(s,DOT11_ASSOC_STATUS_DISASSOCIATED_BY_RESET);StaPower(s,FALSE);if(p.bSetDefaultMIB&&p.dot11ResetType!=dot11_reset_type_phy)StaConfigReset(s);s->observedN=0;DOT11_STATUS_INDICATION confirmation={DOT11_STATUS_RESET_CONFIRM,NDIS_STATUS_SUCCESS};if(s->swOn&&s->power==NdisDeviceStateD0)confirmation.ndisStatus=StaPower(s,TRUE);io->read=sizeof(p);return put(io,&confirmation,sizeof(confirmation));}
++static NDIS_STATUS answer(STA *s,PNDIS_OID_REQUEST r){IO io={0};NDIS_STATUS st;io.id=r->RequestId;switch(r->RequestType){
+  case NdisRequestQueryInformation:case NdisRequestQueryStatistics:io.oid=r->DATA.QUERY_INFORMATION.Oid;io.buf=r->DATA.QUERY_INFORMATION.InformationBuffer;io.out=r->DATA.QUERY_INFORMATION.InformationBufferLength;st=query(s,&io);r->DATA.QUERY_INFORMATION.BytesWritten=io.written;r->DATA.QUERY_INFORMATION.BytesNeeded=io.needed;return st;
+  case NdisRequestSetInformation:io.oid=r->DATA.SET_INFORMATION.Oid;io.buf=r->DATA.SET_INFORMATION.InformationBuffer;io.in=r->DATA.SET_INFORMATION.InformationBufferLength;st=set(s,&io);r->DATA.SET_INFORMATION.BytesRead=io.read;r->DATA.SET_INFORMATION.BytesNeeded=io.needed;return st;
+  case NdisRequestMethod:io.oid=r->DATA.METHOD_INFORMATION.Oid;io.buf=r->DATA.METHOD_INFORMATION.InformationBuffer;io.in=r->DATA.METHOD_INFORMATION.InputBufferLength;io.out=r->DATA.METHOD_INFORMATION.OutputBufferLength;st=method(s,&io);r->DATA.METHOD_INFORMATION.BytesRead=io.read;r->DATA.METHOD_INFORMATION.BytesWritten=io.written;r->DATA.METHOD_INFORMATION.BytesNeeded=io.needed;return st;
+  default:return NDIS_STATUS_NOT_SUPPORTED;}}
+-
++/* For the record: the number in a request where there is one, a state, a filter or an algorithm; otherwise only its length. */
++static ULONG asked(PNDIS_OID_REQUEST r)
++{
++ const UCHAR *p=r->DATA.SET_INFORMATION.InformationBuffer;ULONG v=0,n=r->RequestType==NdisRequestMethod?r->DATA.METHOD_INFORMATION.InputBufferLength:r->DATA.SET_INFORMATION.InformationBufferLength;
++ switch(r->DATA.SET_INFORMATION.Oid){
++ case OID_GEN_CURRENT_PACKET_FILTER:case OID_PNP_SET_POWER:case OID_DOT11_RESET_REQUEST:case OID_DOT11_CURRENT_PHY_ID:case OID_DOT11_AUTO_CONFIG_ENABLED:case OID_DOT11_DESIRED_BSS_TYPE:if(n>=4)CP(&v,p,4);return v;
++ case OID_DOT11_NIC_POWER_STATE:case OID_DOT11_EXCLUDE_UNENCRYPTED:case OID_DOT11_HIDDEN_NETWORK_ENABLED:return n?p[0]:0;
++ case OID_DOT11_ENABLED_AUTHENTICATION_ALGORITHM:case OID_DOT11_ENABLED_UNICAST_CIPHER_ALGORITHM:case OID_DOT11_ENABLED_MULTICAST_CIPHER_ALGORITHM:case OID_DOT11_DESIRED_PHY_LIST:if(n>=16)CP(&v,p+12,4);return v;
++ case OID_DOT11_CIPHER_DEFAULT_KEY:if(n>=FIELD_OFFSET(DOT11_CIPHER_DEFAULT_KEY_VALUE,ucKey))v=p[FIELD_OFFSET(DOT11_CIPHER_DEFAULT_KEY_VALUE,uKeyIndex)]|(ULONG)p[FIELD_OFFSET(DOT11_CIPHER_DEFAULT_KEY_VALUE,AlgorithmId)]<<8|(ULONG)p[FIELD_OFFSET(DOT11_CIPHER_DEFAULT_KEY_VALUE,bDelete)]<<16;return v;
++ }
++ return n;
++}
++NDIS_STATUS StaOidWork(STA *s,PNDIS_OID_REQUEST r)
++{
++ static ULONG odd;BOOLEAN query=r->RequestType==NdisRequestQueryInformation||r->RequestType==NdisRequestQueryStatistics||r->DATA.SET_INFORMATION.Oid==OID_DOT11_ENUM_BSS_LIST;
++ ULONG value=query?0:asked(r),start=mw_sd_now(NULL),took;NDIS_STATUS st=answer(s,r);took=mw_sd_now(NULL)-start;
++ /* questions are many: only the first ones that got no answer */
++ if(!query||(st!=NDIS_STATUS_SUCCESS&&st!=NDIS_STATUS_BUFFER_OVERFLOW&&st!=NDIS_STATUS_BUFFER_TOO_SHORT&&odd++<64))
++  StaTrail(TRAIL_REQUEST|(ULONG)r->RequestType<<8|min(took,0xffff)<<16,r->DATA.SET_INFORMATION.Oid,(ULONG)st,value);
++ return st;
++}
+--- a/wifi-ndis/sta.h
++++ b/wifi-ndis/sta.h
+@@ -5,6 +5,8 @@
+ #include "frames.h"
+ #define STA_TAG 'StwM'
+ #define STA_RESTARTS 3 /* automatic firmware reloads after a backend failure, re-armed by an association */
++#define STA_ANSWER 10000000ull /* 1 s */
++#define STA_ON_AIR 200000ull /* 20 ms */
+ #define STA_MAX_BSS 64u
+ #define STA_MAX_IE 2304u
+ #define STA_MAX_TX 64u
+@@ -13,6 +15,7 @@
+ #define STA_MAX_EXEMPT 4u
+ #define STA_PHY_COUNT 2u
+ #define STA_FILTERS (NDIS_PACKET_TYPE_DIRECTED|NDIS_PACKET_TYPE_BROADCAST|NDIS_PACKET_TYPE_MULTICAST|NDIS_PACKET_TYPE_ALL_MULTICAST)
++#define STA_MANAGEMENT (NDIS_PACKET_TYPE_802_11_DIRECTED_MGMT|NDIS_PACKET_TYPE_802_11_BROADCAST_MGMT|NDIS_PACKET_TYPE_802_11_MULTICAST_MGMT|NDIS_PACKET_TYPE_802_11_ALL_MULTICAST_MGMT)
+ #define STA_DOT_FILTERS (DOT11_PACKET_TYPE_DIRECTED_DATA|DOT11_PACKET_TYPE_BROADCAST_DATA|DOT11_PACKET_TYPE_MULTICAST_DATA|DOT11_PACKET_TYPE_ALL_MULTICAST_DATA)
+ #define HDR(p,t,r,z) do{(p)->Header.Type=(t);(p)->Header.Revision=(r);(p)->Header.Size=(USHORT)(z);}while(0)
+ #define DOT_HDR(p) HDR((p),NDIS_OBJECT_TYPE_DEFAULT,1,sizeof(*(p)))
+@@ -21,21 +24,26 @@
+ #define CP(d,s,n) RtlCopyMemory((d),(s),(n))
+ #define Z(p) RtlZeroMemory((p),sizeof(*(p)))
+ typedef struct { struct mw_ssid ssid; UCHAR mac[6]; ULONG channel,cap,interval,ieLen; LONG rssi; ULONGLONG tsf,host; BOOLEAN tsfValid; UCHAR ie[STA_MAX_IE]; } STA_BSS;
+-typedef struct { ULONG autoconfig,phy,desiredPhy,keyIndex,unreachable,bssType,auth,uc,mc; BOOLEAN hidden,excludeUnenc,stream; struct mw_ssid ssid; UCHAR target[6],assocTarget[6],excluded[STA_MAX_EXCLUDE][6]; ULONG excludedN,exemptN,ieLen; DOT11_PRIVACY_EXEMPTION exempt[STA_MAX_EXEMPT]; UCHAR ie[STA_MAX_IE]; } STA_CONFIG;
+-typedef struct {NDIS_HANDLE handle,rxPool; KSPIN_LOCK lock; KEVENT wake,drained; HANDLE thread; volatile LONG stop,removed,paused,ready,hw; BOOLEAN retryStart,radioPresent; UCHAR restarts; ULONGLONG retryAfter; NDIS_STATUS radioStatus; ULONG notedStep; LONG notedResult;
+- PNDIS_OID_REQUEST oid; PNET_BUFFER_LIST txHead,txTail; ULONG txN; PDEVICE_OBJECT pdo,lower; MW_WIN_BUS bus; struct mw_transport io; struct mw_fullmac *fm; struct mw_firmware fw; UCHAR *nvram; UCHAR mac[6];
+- STA_CONFIG cfg; STA_BSS bss[2][STA_MAX_BSS],peer; ULONG cacheIndex,bssN,visibleN,observedN,filter,lookahead,mcastN; UCHAR mcast[STA_MAX_MCAST][6]; ULONG seq,scanCmd,joinCmd; BOOLEAN scanning,joining,linked,authorized,disconnecting,pairKey,swOn; PVOID scanId; struct mw_ssid scanSsid; unsigned scanBands; BOOLEAN scanPassive; UCHAR scanBssid[6]; ULONG64 scanTime,joinTime,linkTime; NDIS_DEVICE_POWER_STATE power;
++typedef struct { ULONG autoconfig,phy,desiredPhy,keyIndex,unreachable,bssType,auth,uc,mc[2],mcN; BOOLEAN hidden,excludeUnenc,stream; struct mw_ssid ssid; UCHAR target[6],assocTarget[6],excluded[STA_MAX_EXCLUDE][6]; ULONG excludedN,exemptN,ieLen; DOT11_PRIVACY_EXEMPTION exempt[STA_MAX_EXEMPT]; UCHAR ie[STA_MAX_IE]; } STA_CONFIG;
++typedef struct {NDIS_HANDLE handle,rxPool; KSPIN_LOCK lock; KEVENT wake,drained,quiet; HANDLE thread; volatile LONG stop,removed,paused,ready,hw; BOOLEAN retryStart,radioPresent; UCHAR restarts; ULONGLONG retryAfter; NDIS_STATUS radioStatus; ULONG notedStep; LONG notedResult;
++ PNDIS_OID_REQUEST oid; PNET_BUFFER_LIST txHead,txTail; ULONG txN; ULONGLONG owed; /* until when a key waits for our answer to the router */ PDEVICE_OBJECT pdo,lower; MW_WIN_BUS bus; struct mw_transport io; struct mw_fullmac *fm; struct mw_firmware fw; UCHAR *nvram; UCHAR mac[6];
++ ULONG group,groupIndex; /* cipher and key of what the router sends to everybody */ UCHAR toldTx,toldRx;
++ STA_CONFIG cfg; STA_BSS bss[2][STA_MAX_BSS],peer; ULONG cacheIndex,bssN,visibleN,observedN,filter,lookahead,mcastN; UCHAR mcast[STA_MAX_MCAST][6]; ULONG seq,scanCmd,joinCmd; BOOLEAN scanning,joining,seeking,sought,associating,linked,authorized,disconnecting,pairKey,swOn; PVOID scanId; struct mw_ssid scanSsid; unsigned scanBands; BOOLEAN scanPassive; UCHAR scanBssid[6]; ULONG64 scanTime,joinTime,linkTime; NDIS_DEVICE_POWER_STATE power;
+  int linkPending; UCHAR eventPeer[6]; ULONG eventStatus,eventReason; BOOLEAN scanPending; mw_result scanResult,fault;
+  UCHAR reqIE[STA_MAX_IE],respIE[STA_MAX_IE],joinIE[STA_MAX_IE]; unsigned reqLen,respLen,joinLen,reassoc; UCHAR eth[STA_ETH_MAX],wlan[STA_WIFI_MAX]; UCHAR early[2][STA_ETH_MAX]; unsigned earlyN,earlyLen[2];
+  ULONGLONG txOk,rxOk,txFail,rxDrop,txBytes,rxBytes;
+ } STA;
+ extern const NDIS_OID StaOids[]; extern const ULONG StaOidBytes;
+-extern DOT11_AUTH_CIPHER_PAIR StaPairs[2];
++extern DOT11_AUTH_CIPHER_PAIR StaPairs[3];
+ extern const UCHAR StaRates[12],StaBroadcast[6],StaZero[6];
+-void StaConfigReset(STA *s); void StaPhy(DOT11_PHY_ATTRIBUTES *p,ULONG i); void StaCaps(DOT11_EXTSTA_CAPABILITY *p);
++void StaConfigReset(STA *s); void StaCiphers(STA_CONFIG *c,ULONG auth); void StaPhy(DOT11_PHY_ATTRIBUTES *p,ULONG i); void StaCaps(DOT11_EXTSTA_CAPABILITY *p);
+ NDIS_STATUS StaAttributes(STA *s); NDIS_STATUS StaOidWork(STA *s,PNDIS_OID_REQUEST r);
+ NDIS_STATUS StaStatus(mw_result r); void StaInd(STA *s,NDIS_STATUS code,void *data,ULONG len,PVOID id);
+ void StaWorkEvents(STA *s); void StaStartOps(STA *s); void StaStopOps(STA *s,ULONG reason); void StaCallbacks(STA *s,struct mw_callbacks *cb);
+ void StaReceive(void *,const mw_u8 *,unsigned); NDIS_STATUS StaTransmit(STA *,PNET_BUFFER_LIST);
++/* One line of the record that ../triad-r7/wifi-connect/trail.py reads: numbers only, never a name, an address or a key. */
++enum { TRAIL_REQUEST=1, TRAIL_TOLD=4, TRAIL_START=6, TRAIL_PAUSE, TRAIL_RESTART, TRAIL_INIT, TRAIL_HALT, TRAIL_SENT, TRAIL_RECEIVED, TRAIL_BUS,
++       TRAIL_REFUSED=MW_NOTE_REFUSED, TRAIL_EVENT=MW_NOTE_EVENT, TRAIL_FOUND, TRAIL_CHOSEN, TRAIL_FAULT, TRAIL_SOUGHT };
++void StaTrail(ULONG kind,ULONG a,ULONG b,ULONG c);
+ NDIS_STATUS StaPower(STA *,BOOLEAN); void StaLinkState(STA *); void StaLinkEnd(STA *,ULONG); void StaRadioState(STA *);
+ #endif
+--- a/wifi-ndis/station.c
++++ b/wifi-ndis/station.c
+@@ -1,5 +1,18 @@
+ #include "sta.h"
+-void StaInd(STA *s,NDIS_STATUS code,void *data,ULONG len,PVOID id){if(!s->ready||s->stop||s->removed)return;NDIS_STATUS_INDICATION i={0};HDR(&i,NDIS_OBJECT_TYPE_STATUS_INDICATION,1,NDIS_SIZEOF_STATUS_INDICATION_REVISION_1);i.SourceHandle=s->handle;i.StatusCode=code;i.StatusBuffer=data;i.StatusBufferSize=len;i.RequestId=id;NdisMIndicateStatusEx(s->handle,&i);}
++/* The result in what Windows is told, for the record. */
++static ULONG result_in(NDIS_STATUS code,const ULONG *p)
++{
++ switch(code){
++ case NDIS_STATUS_DOT11_SCAN_CONFIRM:return p[0];
++ case NDIS_STATUS_DOT11_CONNECTION_COMPLETION:return ((const DOT11_CONNECTION_COMPLETION_PARAMETERS*)p)->uStatus;
++ case NDIS_STATUS_DOT11_ASSOCIATION_COMPLETION:return ((const DOT11_ASSOCIATION_COMPLETION_PARAMETERS*)p)->uStatus;
++ case NDIS_STATUS_DOT11_DISASSOCIATION:return ((const DOT11_DISASSOCIATION_PARAMETERS*)p)->uReason;
++ case NDIS_STATUS_DOT11_PHY_STATE_CHANGED:return ((const DOT11_PHY_STATE_PARAMETERS*)p)->bSoftwarePhyState;
++ case NDIS_STATUS_LINK_STATE:return ((const NDIS_LINK_STATE*)p)->MediaConnectState;
++ }
++ return 0;
++}
++void StaInd(STA *s,NDIS_STATUS code,void *data,ULONG len,PVOID id){if(!s->ready||s->stop||s->removed)return;StaTrail(TRAIL_TOLD,(ULONG)code,result_in(code,data),s->visibleN<<8|s->bssN);NDIS_STATUS_INDICATION i={0};HDR(&i,NDIS_OBJECT_TYPE_STATUS_INDICATION,1,NDIS_SIZEOF_STATUS_INDICATION_REVISION_1);i.SourceHandle=s->handle;i.StatusCode=code;i.StatusBuffer=data;i.StatusBufferSize=len;i.RequestId=id;NdisMIndicateStatusEx(s->handle,&i);}
+ void StaLinkState(STA *s){NDIS_LINK_STATE link={0};HDR(&link,NDIS_OBJECT_TYPE_DEFAULT,1,NDIS_SIZEOF_LINK_STATE_REVISION_1);link.MediaConnectState=s->linked?MediaConnectStateConnected:MediaConnectStateDisconnected;link.MediaDuplexState=MediaDuplexStateHalf;link.XmitLinkSpeed=link.RcvLinkSpeed=NDIS_LINK_SPEED_UNKNOWN;link.PauseFunctions=NdisPauseFunctionsUnsupported;StaInd(s,NDIS_STATUS_LINK_STATE,&link,sizeof(link),NULL);}
+ /* The hardware state is that of a radio switch on the computer. The tablet has none, so it is always on, also while the
+    chip is not running (OID_DOT11_HARDWARE_PHY_STATE). The WLAN service refuses every search after it was told "off". */
+@@ -15,7 +28,7 @@
+ static void bss_event(void *arg, const struct mw_bss *b)
+ {
+  STA *s = arg;
+- if (!s->scanning || !b || !b->ssid.length || b->ssid.length > 32 || b->ie_size > STA_MAX_IE ||
++ if ((!s->scanning && !s->seeking) || !b || !b->ssid.length || b->ssid.length > 32 || b->ie_size > STA_MAX_IE ||
+      !sta_ies(b->ies,b->ie_size) || !sta_frequency(b->channel) || (b->bssid[0] & 1) ||
+      EQ(b->bssid,StaZero,6) || !(b->capability & DOT11_CAPABILITY_INFO_ESS) ||
+      !in_scan_scope(s,b->channel,b->bssid,&b->ssid)) return;
+@@ -49,14 +62,17 @@
+   while (j < s->observedN && !EQ(next[j].mac,b->mac,6)) ++j;
+   if (j == s->observedN) next[total++] = *b;
+  }
+- s->visibleN = s->observedN;
++ s->visibleN = s->seeking ? total : s->observedN;       /* a search of our own hides nothing */
+  s->bssN = total;
+  s->cacheIndex ^= 1;
+ }
+ static void scan_event(void *c,mw_result result){STA *s=c;s->scanPending=TRUE;s->scanResult=result;}
+ static void link_event(void *c,int associated,const mw_u8 mac[6],mw_u32 status,mw_u32 reason){STA *s=c;s->linkPending=associated?1:-1;CP(s->eventPeer,mac,6);s->eventStatus=status;s->eventReason=reason;}
++static void note_event(void *c,unsigned what,mw_u32 a,mw_u32 b,mw_u32 d){(void)c;StaTrail(what,a,b,d);}
++/* Windows itself takes the countermeasures ("TKIP Countermeasures"). */
++static void mic_event(void *c,int everybody){STA *s=c;if(!s->linked)return;DOT11_TKIPMIC_FAILURE_PARAMETERS p={0};DOT_HDR(&p);p.bDefaultKeyFailure=(BOOLEAN)(everybody!=0);p.uKeyIndex=everybody?s->groupIndex:0;CP(p.PeerMac,s->peer.mac,6);StaInd(s,NDIS_STATUS_DOT11_TKIPMIC_FAILURE,&p,sizeof(p),NULL);}
+ static void fault_event(void *c,mw_result why,mw_u32 fw){STA *s=c;(void)fw;s->fault=why;}
+-void StaCallbacks(STA *s,struct mw_callbacks *cb){cb->context=s;cb->bss=bss_event;cb->scan_done=scan_event;cb->link=link_event;cb->ethernet=StaReceive;cb->fault=fault_event;}
++void StaCallbacks(STA *s,struct mw_callbacks *cb){cb->context=s;cb->bss=bss_event;cb->scan_done=scan_event;cb->link=link_event;cb->ethernet=StaReceive;cb->fault=fault_event;cb->note=note_event;cb->mic=mic_event;}
+ static void scan_done(STA *s,NDIS_STATUS status){if(s->scanning){if(status==NDIS_STATUS_SUCCESS)publish_scan(s);PVOID id=s->scanId;s->scanning=FALSE;s->scanId=NULL;StaInd(s,NDIS_STATUS_DOT11_SCAN_CONFIRM,&status,sizeof(status),id);}s->scanCmd=0;s->scanPending=FALSE;}
+ static void connection_done(STA *s,ULONG why){DOT11_CONNECTION_COMPLETION_PARAMETERS p={0};DOT_HDR(&p);p.uStatus=why;StaInd(s,NDIS_STATUS_DOT11_CONNECTION_COMPLETION,&p,sizeof(p),NULL);s->joining=FALSE;s->earlyN=0;}
+ static void assoc_begin(STA *s){DOT11_ASSOCIATION_START_PARAMETERS p={0};DOT_HDR(&p);CP(p.MacAddr,s->peer.mac,6);p.SSID.uSSIDLength=s->cfg.ssid.length;CP(p.SSID.ucSSID,s->cfg.ssid.bytes,s->cfg.ssid.length);StaInd(s,NDIS_STATUS_DOT11_ASSOCIATION_START,&p,sizeof(p),NULL);}
+@@ -65,33 +81,62 @@
+  typedef struct {DOT11_ASSOCIATION_COMPLETION_PARAMETERS p;ULONG phy;UCHAR body[12+3*STA_MAX_IE];} REPORT;
+  REPORT *r=ExAllocatePoolWithTag(NonPagedPoolNx,sizeof(*r),STA_TAG);DOT11_ASSOCIATION_COMPLETION_PARAMETERS fallback={0};DOT11_ASSOCIATION_COMPLETION_PARAMETERS *p=r?&r->p:&fallback;ULONG len=sizeof(*p);if(r)Z(r);
+  HDR(p,NDIS_OBJECT_TYPE_DEFAULT,2,sizeof(*p));CP(p->MacAddr,s->peer.mac,6);p->uStatus=why;
+- if(why==DOT11_ASSOC_STATUS_SUCCESS){p->AuthAlgo=s->cfg.auth;p->UnicastCipher=s->cfg.uc;p->MulticastCipher=s->cfg.mc;p->bPortAuthorized=s->authorized;p->DSInfo=DOT11_DS_UNKNOWN;
++ if(why==DOT11_ASSOC_STATUS_SUCCESS){p->AuthAlgo=s->cfg.auth;p->UnicastCipher=s->cfg.uc;p->MulticastCipher=s->group;p->bPortAuthorized=s->authorized;p->DSInfo=DOT11_DS_UNKNOWN;
+   if(r){r->phy=(s->peer.channel>14);p->uActivePhyListOffset=FIELD_OFFSET(REPORT,phy);p->uActivePhyListSize=sizeof(r->phy);len=FIELD_OFFSET(REPORT,body);
+-   if(s->peer.ieLen&&s->peer.tsfValid){ULONG off=FIELD_OFFSET(REPORT,body);CP(r->body,&s->peer.tsf,8);USHORT bp=(USHORT)s->peer.interval,cap=(USHORT)s->peer.cap;CP(r->body+8,&bp,2);CP(r->body+10,&cap,2);CP(r->body+12,s->peer.ie,s->peer.ieLen);p->uBeaconOffset=off;p->uBeaconSize=12+s->peer.ieLen;len+=p->uBeaconSize;}
++   if(s->peer.ieLen){ULONG off=FIELD_OFFSET(REPORT,body);CP(r->body,&s->peer.tsf,8);USHORT bp=(USHORT)s->peer.interval,cap=(USHORT)s->peer.cap;CP(r->body+8,&bp,2);CP(r->body+10,&cap,2);CP(r->body+12,s->peer.ie,s->peer.ieLen);p->uBeaconOffset=off;p->uBeaconSize=12+s->peer.ieLen;len+=p->uBeaconSize;}
+    if(s->reqLen){p->bReAssocReq=(BOOLEAN)s->reassoc;p->uAssocReqOffset=len;p->uAssocReqSize=s->reqLen;CP((UCHAR*)r+len,s->reqIE,s->reqLen);len+=s->reqLen;}
+    if(s->respLen){p->bReAssocResp=(BOOLEAN)s->reassoc;p->uAssocRespOffset=len;p->uAssocRespSize=s->respLen;CP((UCHAR*)r+len,s->respIE,s->respLen);len+=s->respLen;}
+   }
+  }StaInd(s,NDIS_STATUS_DOT11_ASSOCIATION_COMPLETION,p,len,NULL);if(r)ExFreePoolWithTag(r,STA_TAG);
+ }
+-void StaLinkEnd(STA *s,ULONG reason){if(s->joining){assoc_done(s,reason);connection_done(s,reason==DOT11_ASSOC_STATUS_CANCELLED?DOT11_CONNECTION_STATUS_CANCELLED:DOT11_CONNECTION_STATUS_FAILURE);}if(s->linked){DOT11_DISASSOCIATION_PARAMETERS p={0};DOT_HDR(&p);CP(p.MacAddr,s->peer.mac,6);p.uReason=reason;s->linked=FALSE;StaInd(s,NDIS_STATUS_DOT11_DISASSOCIATION,&p,sizeof(p),NULL);StaLinkState(s);}s->authorized=s->pairKey=s->disconnecting=FALSE;s->earlyN=0;s->reqLen=s->respLen=0;}
++void StaLinkEnd(STA *s,ULONG reason){s->seeking=FALSE;if(s->joining){if(s->associating)assoc_done(s,reason);connection_done(s,reason==DOT11_ASSOC_STATUS_CANCELLED?DOT11_CONNECTION_STATUS_CANCELLED:DOT11_CONNECTION_STATUS_FAILURE);}if(s->linked){DOT11_DISASSOCIATION_PARAMETERS p={0};DOT_HDR(&p);CP(p.MacAddr,s->peer.mac,6);p.uReason=reason;s->linked=FALSE;StaInd(s,NDIS_STATUS_DOT11_DISASSOCIATION,&p,sizeof(p),NULL);StaLinkState(s);}s->authorized=s->pairKey=s->disconnecting=s->associating=FALSE;s->earlyN=0;s->owed=0;s->reqLen=s->respLen=0;}
+ void StaStopOps(STA *s,ULONG reason){s->joinCmd=0;scan_done(s,NDIS_STATUS_REQUEST_ABORTED);StaLinkEnd(s,reason);}
+-static STA_BSS *choose(STA *s){STA_BSS *best=NULL;LARGE_INTEGER now;KeQuerySystemTime(&now);for(ULONG i=0;i<s->bssN;i++){STA_BSS *e=&s->bss[s->cacheIndex][i];if(now.QuadPart>(LONGLONG)e->host+1200000000ll||e->ssid.length!=s->cfg.ssid.length||!EQ(e->ssid.bytes,s->cfg.ssid.bytes,e->ssid.length))continue;
+- if(!EQ(s->cfg.target,StaBroadcast,6)&&!EQ(s->cfg.target,e->mac,6))continue;if(s->cfg.desiredPhy!=DOT11_PHY_ID_ANY&&s->cfg.desiredPhy!=(ULONG)(e->channel>14))continue;
+- BOOLEAN exclude=FALSE;for(unsigned j=0;j<s->cfg.excludedN;j++)if(EQ(s->cfg.excluded[j],e->mac,6)||EQ(s->cfg.excluded[j],StaBroadcast,6))exclude=TRUE;if(exclude)continue;
+- if(s->cfg.auth==DOT11_AUTH_ALGO_RSNA_PSK){if(!sta_rsn_ccmp(e->ie,e->ieLen))continue;}else if(e->cap&DOT11_CAPABILITY_INFO_PRIVACY)continue;
+- if(!best||e->rssi>best->rssi)best=e;
+- }return best;}
+-static void join(STA *s){DOT11_CONNECTION_START_PARAMETERS start={0};DOT_HDR(&start);start.BSSType=dot11_BSS_type_infrastructure;StaInd(s,NDIS_STATUS_DOT11_CONNECTION_START,&start,sizeof(start),NULL);
+- STA_BSS *candidate=choose(s);if(!candidate){connection_done(s,DOT11_CONNECTION_STATUS_CANDIDATE_LIST_EXHAUSTED);return;}s->peer=*candidate;assoc_begin(s);
++/* The cipher of what this network sends to everybody, if its protection is what Windows asked for. */
++#define STA_UNFIT 0xffffffffu
++static ULONG group_of(const STA_CONFIG *c,const STA_BSS *e)
++{
++ if(c->auth!=DOT11_AUTH_ALGO_RSNA_PSK)return e->cap&DOT11_CAPABILITY_INFO_PRIVACY?STA_UNFIT:DOT11_CIPHER_ALGO_NONE;
++ ULONG group=(ULONG)sta_rsn_ccmp(e->ie,e->ieLen);
++ for(ULONG i=0;group&&i<c->mcN;i++)if(c->mc[i]==group)return group;
++ return STA_UNFIT;
++}
++static STA_BSS *choose(STA *s)
++{
++ STA_BSS *best=NULL,*last=NULL;LARGE_INTEGER now;ULONG named=0,wrong=0;KeQuerySystemTime(&now);
++ for(ULONG i=0;i<s->bssN;i++){
++  STA_BSS *e=&s->bss[s->cacheIndex][i];ULONG why=0;
++  if(e->ssid.length!=s->cfg.ssid.length||!EQ(e->ssid.bytes,s->cfg.ssid.bytes,e->ssid.length))continue;
++  last=e;named++;
++  if(now.QuadPart>(LONGLONG)e->host+1200000000ll)why|=1;                                                  /* not seen for two minutes */
++  if(!EQ(s->cfg.target,StaBroadcast,6)&&!EQ(s->cfg.target,e->mac,6))why|=2;                               /* another one was asked for */
++  if(s->cfg.desiredPhy!=DOT11_PHY_ID_ANY&&s->cfg.desiredPhy!=(ULONG)(e->channel>14))why|=4;
++  for(unsigned j=0;j<s->cfg.excludedN;j++)if(EQ(s->cfg.excluded[j],e->mac,6)||EQ(s->cfg.excluded[j],StaBroadcast,6))why|=8;
++  if(group_of(&s->cfg,e)==STA_UNFIT)why|=16;
++  wrong|=why;if(!why&&(!best||e->rssi>best->rssi))best=e;
++ }
++ if(best)last=best;
++ StaTrail(TRAIL_FOUND,s->bssN<<8|named,wrong|(best?0x100:0),last?sta_rsn_kinds(last->ie,last->ieLen):0);
++ if(best)StaTrail(TRAIL_CHOSEN,best->channel,(ULONG)best->rssi,best->cap);
++ return best;
++}
++static void join(STA *s){if(!s->sought){DOT11_CONNECTION_START_PARAMETERS start={0};DOT_HDR(&start);start.BSSType=dot11_BSS_type_infrastructure;StaInd(s,NDIS_STATUS_DOT11_CONNECTION_START,&start,sizeof(start),NULL);}
++ STA_BSS *candidate=choose(s);
++ if(!candidate&&!s->sought){
++  /* "BSS Network Candidate List": when nothing found so far fits, the station must look for the wanted name itself. */
++  s->sought=TRUE;s->observedN=0;s->scanBands=MW_SCAN_BAND_ALL;s->scanPassive=FALSE;s->scanSsid=s->cfg.ssid;CP(s->scanBssid,StaBroadcast,6);
++  if(mw_scan_mode(s->fm,&s->scanSsid,MW_SCAN_BAND_ALL,0)==MW_OK){s->seeking=TRUE;return;}
++ }
++ if(!candidate){connection_done(s,DOT11_CONNECTION_STATUS_CANDIDATE_LIST_EXHAUSTED);return;}
++ s->peer=*candidate;s->group=group_of(&s->cfg,candidate);s->toldTx=s->toldRx=0;s->associating=TRUE;assoc_begin(s);
+  /* Select exactly one CCMP pairwise cipher and PSK AKM, independently of the AP's other advertised suites. */
+- static const UCHAR rsn[]={48,20,1,0,0,15,172,4,1,0,0,15,172,4,1,0,0,15,172,2,0,0};
+- struct mw_join_params j={0};j.ssid=s->cfg.ssid;CP(j.bssid,s->peer.mac,6);j.security=s->cfg.auth==DOT11_AUTH_ALGO_RSNA_PSK?MW_WPA2_CCMP:MW_OPEN;
++ UCHAR rsn[]={48,20,1,0,0,15,172,(UCHAR)s->group,1,0,0,15,172,4,1,0,0,15,172,2,0,0};
++ struct mw_join_params j={0};j.ssid=s->cfg.ssid;CP(j.bssid,s->peer.mac,6);j.channel=s->peer.channel;j.security=s->cfg.auth!=DOT11_AUTH_ALGO_RSNA_PSK?MW_OPEN:s->group==DOT11_CIPHER_ALGO_TKIP?MW_WPA2_CCMP_TKIP:MW_WPA2_CCMP;
+  s->joinLen=0;BOOLEAN haveRsn=FALSE;if(EQ(s->cfg.assocTarget,StaBroadcast,6)||EQ(s->cfg.assocTarget,s->peer.mac,6)){CP(s->joinIE,s->cfg.ie,s->cfg.ieLen);s->joinLen=s->cfg.ieLen;for(unsigned i=0;i<s->joinLen;i+=2+s->joinIE[i+1])if(s->joinIE[i]==48)haveRsn=TRUE;}
+  if(j.security&&!haveRsn){if(s->joinLen>sizeof(s->joinIE)-sizeof(rsn)){StaLinkEnd(s,DOT11_ASSOC_STATUS_FAILURE);return;}CP(s->joinIE+s->joinLen,rsn,sizeof(rsn));s->joinLen+=sizeof(rsn);}j.association_ies=s->joinIE;j.ie_size=s->joinLen;
+  mw_result rc=mw_join(s->fm,&j);if(rc){s->linkPending=0;StaLinkEnd(s,DOT11_ASSOC_STATUS_FAILURE);}
+ }
+-void StaStartOps(STA *s){if(s->scanCmd&&!s->hw){if(!s->retryStart||KeQueryInterruptTime()-s->scanTime>300000000ull)scan_done(s,NDIS_STATUS_ADAPTER_NOT_READY);return;}if(s->scanCmd){s->scanCmd=0;mw_result rc=mw_scan_mode(s->fm,s->scanSsid.length?&s->scanSsid:NULL,s->scanBands,s->scanPassive);if(rc)scan_done(s,StaStatus(rc));}if(s->joinCmd){s->joinCmd=0;join(s);}}
+-void StaWorkEvents(STA *s){if(s->scanPending)scan_done(s,StaStatus(s->scanResult));if(s->fault){s->fault=0;StaStopOps(s,DOT11_ASSOC_STATUS_SYSTEM_ERROR);InterlockedExchange(&s->hw,0);s->linkPending=0;
++void StaStartOps(STA *s){if(s->scanCmd&&!s->hw){if(!s->retryStart||KeQueryInterruptTime()-s->scanTime>300000000ull)scan_done(s,NDIS_STATUS_ADAPTER_NOT_READY);return;}if(s->scanCmd){s->scanCmd=0;mw_result rc=mw_scan_mode(s->fm,s->scanSsid.length?&s->scanSsid:NULL,s->scanBands,s->scanPassive);if(rc)scan_done(s,StaStatus(rc));}if(s->joinCmd&&!s->scanning){s->joinCmd=0;join(s);}}
++void StaWorkEvents(STA *s){if(s->scanPending&&s->seeking){StaTrail(TRAIL_SOUGHT,(ULONG)s->scanResult,s->observedN,s->bssN);if(s->scanResult==MW_OK)publish_scan(s);s->seeking=s->scanPending=FALSE;s->joinCmd=s->joining;}if(s->scanPending)scan_done(s,StaStatus(s->scanResult));if(s->fault){StaTrail(TRAIL_FAULT,(ULONG)s->fault,(ULONG)s->bus.lastStatus,s->bus.lastCommand);s->fault=0;StaStopOps(s,DOT11_ASSOC_STATUS_SYSTEM_ERROR);InterlockedExchange(&s->hw,0);s->linkPending=0;
+  /* The backend has stopped. Stop both functions, drop the F2 reference, then reload the
+     firmware through the late-F2 retry after 2, 4 and 8 s. A software radio toggle still restarts it. */
+  if(!s->removed){StaPower(s,FALSE);s->radioPresent=FALSE;StaRadioState(s);
+@@ -103,15 +148,24 @@
+  s->reqLen=s->respLen=0;mw_result rc=mw_assoc_frames(s->fm,s->reqIE,sizeof(s->reqIE),&s->reqLen,s->respIE,sizeof(s->respIE),&s->respLen,&s->reassoc);if(rc)s->reqLen=s->respLen=0;
+  if(mw_phase(s->fm)!=MW_PHASE_ASSOCIATED||s->linkPending<0){StaLinkEnd(s,DOT11_ASSOC_STATUS_UNREACHABLE);return;}
+  s->authorized=(s->cfg.auth==DOT11_AUTH_ALGO_80211_OPEN);if(mw_set_port(s->fm,s->authorized)){StaLinkEnd(s,DOT11_ASSOC_STATUS_FAILURE);return;}
+- unsigned early=s->earlyN;s->linked=TRUE;s->restarts=0;s->linkTime=KeQueryInterruptTime();assoc_done(s,DOT11_ASSOC_STATUS_SUCCESS);connection_done(s,DOT11_CONNECTION_STATUS_SUCCESS);StaLinkState(s);
++ unsigned early=s->earlyN;s->linked=TRUE;s->restarts=0;s->linkTime=KeQueryInterruptTime();assoc_done(s,DOT11_ASSOC_STATUS_SUCCESS);s->associating=FALSE;connection_done(s,DOT11_CONNECTION_STATUS_SUCCESS);StaLinkState(s);
+  for(unsigned i=0;i<early;i++)StaReceive(s,s->early[i],s->earlyLen[i]);
+ }
+ static BOOLEAN accept(STA *s,const UCHAR *e){ULONG f=s->filter;if(EQ(e,s->mac,6))return !!(f&NDIS_PACKET_TYPE_DIRECTED);if(!(e[0]&1))return FALSE;
+  if(EQ(e,StaBroadcast,6))return !!(f&NDIS_PACKET_TYPE_BROADCAST);if(f&NDIS_PACKET_TYPE_ALL_MULTICAST)return TRUE;
+  if(f&NDIS_PACKET_TYPE_MULTICAST)for(unsigned i=0;i<s->mcastN;i++)if(EQ(s->mcast[i],e,6))return TRUE;return FALSE;}
++/* For the record: every message of the handshake with its flags, and the first other frames of a connection, those of IPv4 with the UDP port. */
++static void tell_frame(STA *s,ULONG kind,const UCHAR *e,ULONG n,ULONG result)
++{
++ ULONG type=(ULONG)e[12]<<8|e[13],more=0;UCHAR *told=kind==TRAIL_SENT?&s->toldTx:&s->toldRx;
++ if(type==0x888e){if(n>=21)more=(ULONG)e[19]<<8|e[20];}
++ else{if(*told>=24)return;++*told;if(type==0x800&&n>=42&&e[14]==0x45&&e[23]==17)more=(ULONG)e[36]<<8|e[37];}
++ StaTrail(kind,type|more<<16,n,result);
++}
+ void StaReceive(void *arg,const mw_u8 *e,unsigned len){STA *s=arg;if(!s->ready||s->paused||s->removed||s->stop||len<14||len>STA_ETH_MAX)return;
+- if(!s->linked&&s->joining&&sta_eapol(e,len)&&s->earlyN<NUM(s->early)){unsigned i=s->earlyN++;CP(s->early[i],e,len);s->earlyLen[i]=len;return;}
+- if(!s->linked||(!s->authorized&&!sta_eapol(e,len))||!accept(s,e)){s->rxDrop++;return;}
++ if(!s->linked&&s->joining&&sta_eapol(e,len)&&s->earlyN<NUM(s->early)){tell_frame(s,TRAIL_RECEIVED,e,len,1);unsigned i=s->earlyN++;CP(s->early[i],e,len);s->earlyLen[i]=len;return;}
++ ULONG why=!s->linked?2:!s->authorized&&!sta_eapol(e,len)?3:!accept(s,e)?4:0;tell_frame(s,TRAIL_RECEIVED,e,len,why);if(why){s->rxDrop++;return;}
++ if(sta_eapol(e,len))s->owed=KeQueryInterruptTime()+STA_ANSWER;
+  /* FullMAC owns decryption. NativeWifiP receives a decrypted/reassembled infrastructure MSDU. */
+  UCHAR *buf=ExAllocatePoolWithTag(NonPagedPoolNx,STA_WIFI_MAX,STA_TAG);if(!buf){s->rxDrop++;return;}unsigned n=sta_from_eth(buf,e,len,s->peer.mac,s->seq++);
+  PMDL mdl=n?IoAllocateMdl(buf,n,FALSE,FALSE,NULL):NULL;PNET_BUFFER_LIST list=NULL;if(mdl){MmBuildMdlForNonPagedPool(mdl);list=NdisAllocateNetBufferAndNetBufferList(s->rxPool,0,0,mdl,0,n);}
+@@ -121,8 +175,8 @@
+ }
+ NDIS_STATUS StaTransmit(STA *s,PNET_BUFFER_LIST list){if(!s->hw||!s->linked)return NDIS_STATUS_MEDIA_DISCONNECTED;for(PNET_BUFFER nb=NET_BUFFER_LIST_FIRST_NB(list);nb;nb=NET_BUFFER_NEXT_NB(nb)){
+  ULONG n=NET_BUFFER_DATA_LENGTH(nb);if(n>sizeof(s->wlan)||n<32)return NDIS_STATUS_INVALID_LENGTH;UCHAR *p=NdisGetDataBuffer(nb,n,s->wlan,1,0);if(!p)return NDIS_STATUS_RESOURCES;
+- ULONG len=sta_to_eth(s->eth,p,n,s->mac,s->peer.mac);if(!len||(!s->authorized&&!sta_eapol(s->eth,len))){s->txFail++;return NDIS_STATUS_INVALID_DATA;}
++ ULONG len=sta_to_eth(s->eth,p,n,s->mac,s->peer.mac);if(!len||(!s->authorized&&!sta_eapol(s->eth,len))){if(len)tell_frame(s,TRAIL_SENT,s->eth,len,3);s->txFail++;return NDIS_STATUS_INVALID_DATA;}
+  mw_result rc=mw_send_ethernet(s->fm,s->eth,len);for(unsigned i=0;rc==MW_NO_CREDIT&&i<30&&!s->paused&&!s->stop&&!s->removed;i++){
+   LARGE_INTEGER slice;slice.QuadPart=-10000;KeDelayExecutionThread(KernelMode,FALSE,&slice);rc=mw_service(s->fm);StaWorkEvents(s);if(rc||!s->linked)break;rc=mw_send_ethernet(s->fm,s->eth,len);}
+- if(rc||!s->linked){s->txFail++;return rc?StaStatus(rc):NDIS_STATUS_MEDIA_DISCONNECTED;}s->txOk++;s->txBytes+=len;
++ tell_frame(s,TRAIL_SENT,s->eth,len,(ULONG)rc);if(rc||!s->linked){s->txFail++;return rc?StaStatus(rc):NDIS_STATUS_MEDIA_DISCONNECTED;}s->txOk++;s->txBytes+=len;if(sta_eapol(s->eth,len)&&s->owed)s->owed=KeQueryInterruptTime()+STA_ON_AIR;
+  }return NDIS_STATUS_SUCCESS;}
+--- a/wifi-ndis/tests/armnt.py
++++ b/wifi-ndis/tests/armnt.py
+@@ -71,10 +71,10 @@
+     def assoc_info(self):
+         return b'' if self.omit_assoc_fixed else super().assoc_info()
+ 
+-    def report_bss(self, mac, channel, rssi=-57, ssid=model.SSID, spec=None, control=None, scan_id=None):
+-        ies = bytes([0, len(ssid)]) + ssid + model.RSN
++    def report_bss(self, mac, channel, rssi=-57, ssid=model.SSID, spec=None, control=None, scan_id=None, protection=model.RSN):
++        ies = bytes([0, len(ssid)]) + ssid + protection
+         body = bytearray(128)
+-        struct.pack_into('<II6sHHB', body, 0, 109, len(body) + len(ies), mac, 100, 0x411, len(ssid))
++        struct.pack_into('<II6sHHB', body, 0, 109, len(body) + len(ies), mac, 100, 0x411 if protection else 0x401, len(ssid))
+         body[19:19 + len(ssid)] = ssid
+         if spec is None:
+             band = (0x1000 if channel <= 14 else 0xd000) if self.ioctl_version == 2 else (0x2b00 if channel <= 14 else 0x1b00)
+@@ -92,10 +92,8 @@
+         msg = model.event(*args, **kwargs)
+         self.enqueue(1, b'\x20\0\0\0' + self.mac + msg[6:])
+ 
+-    def ethernet(self, frame, protected=None):
+-        if protected is None:
+-            protected = frame[12:14] != b'\x88\x8e'
+-        self.air_frame(frame, protected)
++    def ethernet(self, frame):
++        self.air_frame(frame)
+ 
+ 
+ class Miniport:
+@@ -140,6 +138,7 @@
+         self.fragmented_copies = 0
+         self.events, self.rx, self.tx, self.completed, self.timeline = [], [], [], [], []
+         self.notes = []
++        self.registry, self.trail, self.gate_open, self.passing = {}, None, True, 0
+         self.attributes, self.signaled, self.handlers = {}, {}, {}
+         self.worker = None
+         u.mem_map(pe.OPTIONAL_HEADER.ImageBase, (pe.OPTIONAL_HEADER.SizeOfImage + 4095) & ~4095)
+@@ -401,13 +400,31 @@
+             while (char := self.read(b + len(text), 2)) != bytes(2):
+                 text += char
+             u.mem_write(a, struct.pack('<HHI', len(text), len(text) + 2, b))
++        elif name == 'ZwSetValueKey' and d == 3:  # REG_BINARY: the record, always in full length
++            assert a == 0x5e67 and self.string(b) == f"MochaTrail{self.registry['MochaTrailRun'] & 3}" and self.arg(5) == 40 + 800 * 20
++            self.trail = self.read(self.arg(4), self.arg(5))
+         elif name == 'ZwSetValueKey':
+             assert (a, d, self.arg(5)) == (0x5e67, 4, 4)  # REG_DWORD
+-            self.notes.append((self.string(b), self.word(self.arg(4))))
++            if self.string(b) != 'MochaTrailRun':
++                self.notes.append((self.string(b), self.word(self.arg(4))))
++            self.registry[self.string(b)] = self.word(self.arg(4))
++        elif name == 'ZwQueryValueKey':
++            assert (a, c) == (0x5e67, 2)  # KeyValuePartialInformation
++            value = self.registry.get(self.string(b))
++            if value is None:
++                status = 0xc0000034  # STATUS_OBJECT_NAME_NOT_FOUND
++            else:
++                u.mem_write(d, struct.pack('<4I', 0, 4, 4, value))
++        elif name == 'ExAcquireRundownProtection':
++            status = int(self.gate_open)
++            self.passing += status
++        elif name == 'ExReleaseRundownProtection':
++            assert self.passing
++            self.passing -= 1
+         elif name == 'ZwClose':
+             assert a == 0x5e67
+         elif name not in ('NdisCloseConfiguration', 'KeInitializeSpinLock', 'KeAcquireSpinLockRaiseToDpc',
+-                          'KeReleaseSpinLock', 'MmBuildMdlForNonPagedPool'):
++                          'KeReleaseSpinLock', 'MmBuildMdlForNonPagedPool', 'KeGetCurrentIrql'):  # PASSIVE_LEVEL
+             raise AssertionError(f'unmodeled OS call {name}')
+         u.reg_write(UC_ARM_REG_R0, status & 0xffffffff)
+         u.reg_write(UC_ARM_REG_PC, u.reg_read(UC_ARM_REG_LR))
+--- a/wifi-ndis/tests/ndis_regression.py
++++ b/wifi-ndis/tests/ndis_regression.py
+@@ -18,6 +18,9 @@
+ REMOTE = bytes.fromhex('0a2132435465')
+ VENDOR = bytes.fromhex('dd0602112271a9c4')
+ SNAP = bytes.fromhex('aaaa03000000')
++CHECK_KEYS = bytes(range(0x60, 0x70))
++# What a router in WPA/WPA2 mixed mode announces: both ciphers between it and a station, TKIP for what it sends to everybody.
++MIXED = bytes.fromhex('30180100000fac020200000fac04000fac020100000fac020000' 'dd1a0050f20101000050f20202000050f2040050f20201000050f202')
+ 
+ 
+ def require(value, message):
+@@ -41,6 +44,7 @@
+         self.oid_count = 0
+         self.checks = []
+         self.evidence = {}
++        self.router = dict(phy=1, frequency=5180, rssi=-55, spec=0xd024, ies=model.BSS_IE, cap=0x411, rsn=model.RSN, group='CCMP')
+ 
+     def record(self, name):
+         self.checks.append(name)
+@@ -58,7 +62,7 @@
+     def field(self, buf, name, field, fmt='I'):
+         return struct.unpack_from('<' + fmt, buf, self.k[name + '.' + field])[0]
+ 
+-    def oid(self, name, data=b'', out=0, method='set', want='SUCCESS', port=0):
++    def oid(self, name, data=b'', out=0, method='set', want='SUCCESS', port=0, meanwhile=None):
+         m, k = self.m, self.k
+         self.request_id += 1
+         self.oid_count += 1
+@@ -78,6 +82,8 @@
+         status = m.start(m.handlers['OidRequestHandler'], [m.adapter, ptr])
+         if status == k['NDIS_STATUS_PENDING']:
+             m.pump()
++            if meanwhile:
++                meanwhile(lambda: len(m.completed) == before)
+             require(len(m.completed) == before + 1 and m.completed[-1][0] == ptr, f'{name} completion identity')
+             status = m.completed[-1][1]
+         else:
+@@ -137,11 +143,37 @@
+         self.oid('DOT11_PORT_STATE_NOTIFICATION', self.structure('DOT11_PORT_STATE_NOTIFICATION', True,
+                                                                  PeerMac=peer, bOpen=bytes([open_])), want=want)
+ 
+-    def key(self, pairwise=True, remove=False, peer=AP, want='SUCCESS'):
++    def ciphers(self, name):
++        out = self.query('DOT11_ENABLED_' + name + '_CIPHER_ALGORITHM', 64)
++        count = self.field(out, 'DOT11_SSID_LIST', 'uNumOfEntries')
++        return list(struct.unpack_from(f'<{count}I', out, self.k['DOT11_CIPHER_ALGORITHM_LIST.AlgorithmIds']))
++
++    def choose(self, name, algorithm):
++        kind = 'AUTH' if name == 'AUTHENTICATION' else 'CIPHER'
++        self.list_oid('DOT11_ENABLED_' + name + ('_ALGORITHM' if kind == 'AUTH' else '_CIPHER_ALGORITHM'), f'DOT11_{kind}_ALGORITHM_LIST', 'AlgorithmIds',
++                      p32(self.k[f'DOT11_{kind}_ALGO_{algorithm}']))
++
++    def wait(self, ms, answer=None):
++        # A key that has to wait: first for our answer to the router, if there is one, then for ms.
++        def meanwhile(held):
++            keys = len(self.m.card.keys)
++            require(held(), 'the key did not wait')
++            if answer:
++                self.send(answer)
++            for step in (ms * 9 // 10, ms):
++                require(held() and len(self.m.card.keys) == keys, 'the key overtook the answer to the router')
++                self.m.card.ms += step
++                self.m.pump()
++        return meanwhile
++
++    def key(self, pairwise=True, remove=False, peer=AP, want='SUCCESS', tkip=False, index=1, reaches=True, meanwhile=None):
+         c = self.m.card
+         ccmp = self.structure('DOT11_KEY_ALGO_CCMP', ucIV48Counter=c.pn, ulCCMPKeyLength=16)
+         ccmp = b'' if remove else ccmp[:self.k['DOT11_KEY_ALGO_CCMP.ucCCMPKey']] + c.keybytes
+-        tail = dict(AlgorithmId=self.k['DOT11_CIPHER_ALGO_CCMP'], bDelete=bytes([remove]), usKeyLength=struct.pack('<H', len(ccmp)))
++        if tkip and not remove:
++            ccmp = self.structure('DOT11_KEY_ALGO_TKIP_MIC', ucIV48Counter=c.pn, ulTKIPKeyLength=16, ulMICKeyLength=16)
++            ccmp = ccmp[:self.k['DOT11_KEY_ALGO_TKIP_MIC.ucTKIPMICKeys']] + c.keybytes + CHECK_KEYS
++        tail = dict(AlgorithmId=self.k['DOT11_CIPHER_ALGO_' + ('TKIP' if tkip else 'CCMP')], bDelete=bytes([remove]), usKeyLength=struct.pack('<H', len(ccmp)))
+         if pairwise:
+             t = 'DOT11_CIPHER_KEY_MAPPING_KEY_VALUE'
+             hdr = self.structure(t, Direction=self.k['DOT11_DIR_BOTH'], PeerMacAddr=peer, **tail)
+@@ -151,22 +183,23 @@
+             oid = 'DOT11_CIPHER_KEY_MAPPING_KEY'
+         else:
+             t = 'DOT11_CIPHER_DEFAULT_KEY_VALUE'
+-            hdr = self.structure(t, True, uKeyIndex=1, **tail)
++            hdr = self.structure(t, True, uKeyIndex=index, **tail)
+             data = hdr[:self.k[t + '.ucKey']] + ccmp
+             oid = 'DOT11_CIPHER_DEFAULT_KEY'
+         count = len(c.keys)
+-        self.oid(oid, data, want=want)
+-        if want != 'SUCCESS':
++        self.oid(oid, data, want=want, meanwhile=meanwhile)
++        if want != 'SUCCESS' or not reaches:
+             require(len(c.keys) == count, 'rejected key reached firmware')
+             return
+         require(len(c.keys) == count + 1, 'missing firmware key')
+         key = c.keys[-1]
+-        require(len(key) == 164 and u32(key, 0)[0] == (0 if pairwise else 1), 'key index')
++        require(len(key) == 164 and u32(key, 0)[0] == (0 if pairwise else index), 'key index')
+         require(key[156:162] == (peer if pairwise else bytes(6)), 'firmware key destination')
+         if remove:
+             require(u32(key, 4)[0] == 0 and not any(key[8:24]), 'key deletion')
+         else:
+-            require(u32(key, 4)[0] == 16 and key[8:24] == c.keybytes and u32(key, 112)[0] == 4, 'firmware CCMP key')
++            require(u32(key, 4)[0] == (32 if tkip else 16) and key[8:40] == c.keybytes + (CHECK_KEYS if tkip else bytes(16)) and
++                    u32(key, 112)[0] == (2 if tkip else 4), 'firmware key and its cipher')
+             require(key[140:146] == c.pn[2:] + c.pn[:2] and u32(key, 132)[0] == 1, 'firmware receive sequence')
+ 
+     def send(self, eth, *, qos=False, bssid=AP, source=None, split=None, want='SUCCESS'):
+@@ -187,10 +220,10 @@
+         require(m.tx[count:] == [(nbl, self.k['NDIS_STATUS_' + want])], f'TX NBL completion {m.tx[count:]} != {want}')
+         require(m.card.net[sent:] == ([eth] if want == 'SUCCESS' else []), 'firmware BDC TX bytes')
+ 
+-    def receive(self, eth, accepted, seq=None, protected=None):
++    def receive(self, eth, accepted, seq=None):
+         m, k = self.m, self.k
+         start = len(m.rx)
+-        m.card.ethernet(eth, protected)
++        m.card.ethernet(eth)
+         m.pump()
+         require(len(m.rx) == start + int(accepted), f'RX {eth[:14].hex()} accepted={accepted}')
+         if accepted:
+@@ -232,8 +265,8 @@
+         require(frame == expected, 'FromDS address/SNAP/payload conversion')
+         t = 'DOT11_EXTSTA_RECV_CONTEXT'
+         require(struct.unpack_from('<BBH', ctx) == (self.k['NDIS_OBJECT_TYPE_DEFAULT'], 1, self.k[t]), 'RX context header')
+-        require(self.field(ctx, t, 'uPhyId') == 1 and self.field(ctx, t, 'uChCenterFrequency') == 5180 and
+-                self.field(ctx, t, 'lRSSI', 'i') == -55 and self.field(ctx, t, 'usNumberOfMPDUsReceived', 'H') == 1, 'RX PHY metadata')
++        require(self.field(ctx, t, 'uPhyId') == self.router['phy'] and self.field(ctx, t, 'uChCenterFrequency') == self.router['frequency'] and
++                self.field(ctx, t, 'lRSSI', 'i') == self.router['rssi'] and self.field(ctx, t, 'usNumberOfMPDUsReceived', 'H') == 1, 'RX PHY metadata')
+ 
+     def boot(self):
+         m, k = self.m, self.k
+@@ -392,9 +425,10 @@
+                               completed_bss={mac.hex(':'): v for mac, v in after.items()})
+             if band == 'erp':
+                 # The configured 5 GHz candidate was genuinely found by the previous full scan.
+-                count = card.commands.count((26, 2))
++                count = len(card.joins)
++                self.router['rssi'] = -57
+                 self.connect(fail=True)
+-                require(card.commands.count((26, 2)) == count + 1, 'unscanned previous candidate lost after successful ERP scan')
++                require(len(card.joins) == count + 1, 'unscanned previous candidate lost after successful ERP scan')
+                 data['hidden_five_ghz_candidate_joined'] = True
+ 
+         previous = self.bss_cache()
+@@ -430,11 +464,8 @@
+         require(two in recovered, 'no recovery after malformed or denied domain queries')
+         self.oid('DOT11_FLUSH_BSS_LIST')
+         flushed = self.bss_cache()
+-        before = card.commands.count((26, 2))
+-        self.oid('DOT11_CONNECT_REQUEST')
+-        _, complete = self.event('DOT11_CONNECTION_COMPLETION')
+-        exhausted = self.field(complete, 'DOT11_CONNECTION_COMPLETION_PARAMETERS', 'uStatus') == self.k['DOT11_CONNECTION_STATUS_CANDIDATE_LIST_EXHAUSTED']
+-        require(not flushed and exhausted and card.commands.count((26, 2)) == before, 'flush left a visible or hidden candidate')
++        self.look_in_vain()
++        require(not flushed, 'flush left a visible candidate')
+         data['flush_visible_and_candidates'] = True
+         rid = self.request_scan(())
+         card.report_bss(two, 6)
+@@ -501,39 +532,47 @@
+         ssid = self.structure('DOT11_SSID', uSSIDLength=len(SSID), ucSSID=SSID)
+         self.list_oid('DOT11_DESIRED_SSID_LIST', 'DOT11_SSID_LIST', 'SSIDs', ssid)
+         self.list_oid('DOT11_DESIRED_BSSID_LIST', 'DOT11_BSSID_LIST', 'BSSIDs', AP)
+-        self.list_oid('DOT11_ENABLED_AUTHENTICATION_ALGORITHM', 'DOT11_AUTH_ALGORITHM_LIST', 'AlgorithmIds', p32(k['DOT11_AUTH_ALGO_RSNA_PSK']))
+-        # Auth/cipher OIDs arrive separately. CONNECT must decline the incomplete tuple.
+-        self.oid('DOT11_CONNECT_REQUEST', want='INVALID_DATA')
++        ccmp, tkip, none = (k['DOT11_CIPHER_ALGO_' + name] for name in ('CCMP', 'TKIP', 'NONE'))
++        # Every authentication method comes with its ciphers. For a password network 15035 sets only the one for our own frames.
++        for algorithm, unicast, multicast in (('80211_OPEN', [none], [none]), ('RSNA_PSK', [ccmp], [ccmp, tkip])):
++            self.choose('AUTHENTICATION', algorithm)
++            require((self.ciphers('UNICAST'), self.ciphers('MULTICAST')) == (unicast, multicast), f'ciphers that come with {algorithm}')
++        # CONNECT must decline ciphers that do not belong to the authentication method.
+         for name in ('UNICAST', 'MULTICAST'):
+-            self.list_oid('DOT11_ENABLED_' + name + '_CIPHER_ALGORITHM', 'DOT11_CIPHER_ALGORITHM_LIST', 'AlgorithmIds', p32(k['DOT11_CIPHER_ALGO_CCMP']))
++            self.choose(name, 'NONE')
++            self.oid('DOT11_CONNECT_REQUEST', want='INVALID_DATA')
++            self.choose('AUTHENTICATION', 'RSNA_PSK')
++        self.choose('UNICAST', 'CCMP')
+         t = 'DOT11_ASSOCIATION_PARAMS'
+         assoc = self.structure(t, True, BSSID=AP, uAssocRequestIEsOffset=k[t], uAssocRequestIEsLength=len(VENDOR)) + VENDOR
+         self.oid('DOT11_ASSOCIATION_PARAMS', assoc)
+         self.m.card.assoc_request = bytes([0, len(SSID)]) + SSID + model.RSN + VENDOR
+         self.m.card.assoc_response = bytes.fromhex('010482848b96') + model.RSN
+ 
+-    def connect(self, *, reassoc=False, fail=False, early=b''):
+-        m, k, card = self.m, self.k, self.m.card
++    def connect(self, *, reassoc=False, fail=False, early=b'', link_first=False, begun=False):
++        m, k, card, router = self.m, self.k, self.m.card, self.router
+         card.reassoc = reassoc
+-        first = len(m.events)
+-        self.oid('DOT11_CONNECT_REQUEST')
++        first, joins = len(m.events) - 2 * begun, len(card.joins) - begun
++        if not begun:
++            self.oid('DOT11_CONNECT_REQUEST')
+         require(len(m.events) == first + 2, 'connection prematurely completed')
+         self.event('DOT11_CONNECTION_START', first)
+         _, start = self.event('DOT11_ASSOCIATION_START', first + 1)
+         t = 'DOT11_ASSOCIATION_START_PARAMETERS'
+         require(start[k[t + '.MacAddr']:][:6] == AP and start[k[t + '.SSID'] + k['DOT11_SSID.ucSSID']:][:len(SSID)] == SSID, 'association start SSID/BSSID')
+-        require(('wpaie', model.RSN) in card.vars and any(key == 'vndr_ie' and val.endswith(VENDOR) for key, val in card.vars), 'RSN/vendor IEs did not reach firmware')
+-        require((26, 2) in card.commands, 'firmware SET_SSID missing')
++        protected = router['group'] != 'NONE'
++        require([val for key, val in card.vars if key == 'wpaie'][-1] == router['rsn'], 'our element did not reach the firmware')
++        require(not protected or any(key == 'vndr_ie' and val.endswith(VENDOR) for key, val in card.vars), 'vendor IE did not reach firmware')
++        require(card.joins[joins:] == [('join', router['spec'])] and card.wsec == dict(NONE=0, CCMP=4, TKIP=6)[router['group']], 'how the firmware was asked to join')
+         self.oid('DOT11_CONNECT_REQUEST', want='INVALID_STATE')
+-        card.notify(16, flags=1)
+-        m.pump()
+-        require(len(m.events) == first + 2, 'LINK alone completed association')
+         count = len(m.rx)
+         if early:
+             card.ethernet(early)
+             m.pump()
+-            require(len(m.rx) == count, 'EAPOL indicated before association')
+-        card.notify(0, 3 if fail else 0, reason=7 if fail else 0)
++            require(len(m.rx) == count and len(m.events) == first + 2, 'EAPOL indicated before association')
++        # The firmware reports a success twice, in either order. The first report counts, the second one says nothing new.
++        reports = [dict(kind=16, flags=1), dict(kind=0)][::1 if link_first else -1]
++        card.notify(**(dict(kind=0, status=3, reason=7) if fail else reports[0]))
+         m.pump()
+         _, result = self.event('DOT11_ASSOCIATION_COMPLETION', first + 2)
+         t = 'DOT11_ASSOCIATION_COMPLETION_PARAMETERS'
+@@ -546,16 +585,17 @@
+             return
+         self.event('LINK_STATE', first + 4)
+         require(self.field(result, t, 'uStatus') == 0 and connection == 0, 'association status')
+-        require(self.field(result, t, 'bPortAuthorized', 'B') == 0, 'WPA2 starts with closed port')
+-        require(self.field(result, t, 'AuthAlgo') == k['DOT11_AUTH_ALGO_RSNA_PSK'] and self.field(result, t, 'UnicastCipher') ==
+-                self.field(result, t, 'MulticastCipher') == k['DOT11_CIPHER_ALGO_CCMP'], 'association security suites')
++        require(self.field(result, t, 'bPortAuthorized', 'B') == (not protected), 'WPA2 starts with closed port')
++        require([self.field(result, t, field) for field in ('AuthAlgo', 'UnicastCipher', 'MulticastCipher')] ==
++                [k['DOT11_AUTH_ALGO_' + ('RSNA_PSK' if protected else '80211_OPEN')], k['DOT11_CIPHER_ALGO_' + ('CCMP' if protected else 'NONE')],
++                 k['DOT11_CIPHER_ALGO_' + router['group']]], 'association security suites')
+         require(self.field(result, t, 'bReAssocReq', 'B') == self.field(result, t, 'bReAssocResp', 'B') == int(reassoc), 'reassociation flags')
+-        require(self.field(result, t, 'uBeaconSize') == self.field(result, t, 'uBeaconOffset') == 0, 'unobserved beacon body')
+         observed = {}
+         header = struct.unpack_from('<BBH', result)
+         require(header == (k['NDIS_OBJECT_TYPE_DEFAULT'], 2, k[t]), 'association header')
+         spans = []
+-        bodies = [('ActivePhyList', p32(1))]
++        # The scan result has no time stamp; Windows needs the rest of the beacon for the handshake.
++        bodies = [('ActivePhyList', p32(router['phy'])), ('Beacon', bytes(8) + struct.pack('<HH', 100, router['cap']) + router['ies'])]
+         if card.omit_assoc_fixed:
+             for body in ('AssocReq', 'AssocResp'):
+                 require(self.field(result, t, 'u' + body + 'Offset') == self.field(result, t, 'u' + body + 'Size') == 0,
+@@ -581,6 +621,9 @@
+         for field in ('BSSID', 'PeerMacAddress'):
+             require(entry[k['DOT11_ASSOCIATION_INFO_EX.' + field]:][:6] == AP, f'association info {field}')
+         require(self.query('GEN_MEDIA_CONNECT_STATUS', 4) == p32(k['NdisMediaStateConnected']), 'media did not connect')
++        card.notify(**reports[1])
++        m.pump()
++        require(len(m.events) == first + 5, 'the second report of the same success was told to Windows')
+ 
+     def disconnect(self):
+         m, k = self.m, self.k
+@@ -602,10 +645,11 @@
+         incoming = MODEL_MAC + REMOTE + b'\x08\x06' + arp
+         tx_eapol = AP + MODEL_MAC + bytes.fromhex('888e02010000')  # EAPOL-Start
+         rx_eapol = MODEL_MAC + AP + b'\x88\x8e' + key_pdu(0x008a, bytes(range(32)))
+-        self.connect(early=rx_eapol)
++        self.connect(early=rx_eapol, link_first=True)
+         self.record('firmware-confirmed association, request/response fixed fields and IEs, early EAPOL released after link indication')
+         self.port(True, want='INVALID_STATE')
+-        self.key(peer=REMOTE, want='INVALID_DATA')
++        # The router's message has no answer yet. A key waits for it, but not longer than a second.
++        self.key(peer=REMOTE, want='INVALID_DATA', meanwhile=self.wait(1000))
+         self.send(eth, want='INVALID_DATA')
+         self.receive(incoming, False)
+         self.send(tx_eapol)
+@@ -615,9 +659,13 @@
+         self.receive(rx_eapol, True, 1)
+         self.evidence['closed_port_eapol'] = dict(tx_key_eth_hex=tx_key.hex(), rx_key_eth_hex=rx_eapol.hex(),
+                                                   rx_key_dot11_hex=self.m.rx[-1][0].hex())
+-        self.key()
++        self.key(meanwhile=self.wait(20, tx_key))
++        self.record('a key waits for our answer to the router and 20 ms more, or for a second without an answer')
++        # 15035 sends no port notification for a password network. The accepted pairwise key opens the port.
++        self.send(eth)
+         self.key(pairwise=False)
+         self.port(True, peer=REMOTE, want='INVALID_DATA')
++        self.port(False)
+         self.send(eth, want='INVALID_DATA')
+         self.receive(incoming, False)
+         self.port(True)
+@@ -626,32 +674,46 @@
+         self.send(eth, bssid=REMOTE, want='INVALID_DATA')
+         self.send(eth, source=REMOTE, want='INVALID_DATA')
+         self.receive(incoming, True, 2)
+-        self.receive(incoming, False, protected=False)
+         self.receive(REMOTE + incoming[6:], False)
+         self.receive(b'\xff' * 6 + incoming[6:], True, 3)
+         self.evidence.update(tods_to_bdc_ethernet_hex=self.m.card.net[-1].hex(), fromds_rx_80211_hex=self.m.rx[-2][0].hex())
+         group = bytes.fromhex('01005e251009')
+         other_group = bytes.fromhex('01005e25100a')
++        # What 15035 sets after the link: a list with IPv6 groups, and a filter that asks for management frames, too.
++        everything = bytes.fromhex('333300000001' '3333ffd1c37a' '01005e000001')
++        self.oid('802_3_MULTICAST_LIST', everything)
++        self.oid('GEN_CURRENT_PACKET_FILTER', p32(0x4000b))
++        self.receive(everything[:6] + incoming[6:], True, 4)
+         self.oid('DOT11_MULTICAST_LIST', group)
+         self.oid('DOT11_CURRENT_PACKET_FILTER', p32(self.k['DOT11_PACKET_TYPE_DIRECTED_DATA'] | self.k['DOT11_PACKET_TYPE_MULTICAST_DATA']))
+-        self.receive(group + incoming[6:], True, 4)
+-        self.receive_after_read_error(group + incoming[6:], 5)
++        self.receive(group + incoming[6:], True, 5)
++        self.receive_after_read_error(group + incoming[6:], 6)
+         self.record('F2 header read error: linked backend F2 abort, terminate and NAK; the frame indicated once after NAKHANDLED, no status indication')
+         self.send_after_write_error(eth)
+         self.record('F2 write errors: linked backend F2 abort and write frame terminate; the Data NBL fails with NDIS_STATUS_FAILURE and the next is sent, the group key command written again and the OID completes; no status indication')
+         self.receive(other_group + incoming[6:], False)
+-        self.record('firmware allmulti and WPA2 plaintext filtering with NDIS multicast list and directed filter')
++        self.record('firmware allmulti with NDIS multicast list and directed filter; IPv6 groups and a filter with management frames accepted')
+         self.record('WPA2 controlled-port bidirectional EAPOL/ordinary traffic, pairwise/group CCMP and PN, wrong peer, TX addresses and RX filter')
+         self.key(remove=True)
+         self.send(eth, want='INVALID_DATA')
+         self.receive(incoming, False)
+         self.send(tx_eapol)
+         self.port(True, want='INVALID_STATE')
+-        self.key(pairwise=False, remove=True)
++        self.key(pairwise=False, remove=True, meanwhile=self.wait(20))
++        # What is gone may be deleted again: the firmware may not know the key, the router is another one, the link has ended.
++        self.key(remove=True)
++        self.key(remove=True, peer=REMOTE, reaches=False)
++        self.m.card.refused_flag = 'wsec_key'
++        self.key(want='FAILURE', reaches=False)
++        self.key(pairwise=False, remove=True, reaches=False)
++        self.m.card.refused_flag = None
+         self.disconnect()
++        self.key(remove=True, reaches=False)
++        self.key(pairwise=False, remove=True, reaches=False)
++        self.key(want='INVALID_STATE')
+         self.send(tx_eapol, want='MEDIA_DISCONNECTED')
+         self.receive(rx_eapol, False)
+-        self.record('pairwise delete closes port, group delete, OS disconnect, empty association list and disconnected TX/RX refusal')
++        self.record('pairwise delete closes port, group delete, both accepted again when the key is gone, OS disconnect, empty association list and disconnected TX/RX refusal')
+         self.connect(reassoc=True)
+         self.disconnect()
+         self.record('reassociation request carries current AP address and complete fixed fields/IEs; response and flags match firmware')
+@@ -662,12 +724,141 @@
+         self.record('firmware association without fixed fields exposes no synthetic request or response frame body')
+         self.connect(fail=True, early=rx_eapol)
+         self.oid('DOT11_FLUSH_BSS_LIST')
+-        before = self.m.card.commands.count((26, 2))
++        self.look_in_vain()
++        self.record('firmware refusal discards early EAPOL; without a known router the driver looks for the name itself, and only then the list is exhausted, without a join')
++
++    def end_search(self):
++        self.m.card.scan_complete()
++        self.m.pump()
++        self.m.pump()  # the worker takes up the connection in its next round
++
++    def look_in_vain(self, found=None):
++        # No known router fits: the driver itself looks for the wanted name on all channels, once, before it gives up.
++        m, card = self.m, self.m.card
++        first, joins, searches = len(m.events), len(card.joins), len(card.scan_requests)
+         self.oid('DOT11_CONNECT_REQUEST')
++        require(len(m.events) == first + 1 and len(card.scan_requests) == searches + 1, 'no search of its own')
++        self.event('DOT11_CONNECTION_START', first)
++        require((card.scan_requests[-1]['ssid'], card.scan_requests[-1]['chanspecs']) == (SSID, ()), 'what the driver looked for')
++        self.oid('DOT11_SCAN_REQUEST', self.scan_input(), want='MEDIA_BUSY')
++        if found:
++            found()
++        self.end_search()
+         _, done = self.event('DOT11_CONNECTION_COMPLETION')
+-        require(self.field(done, 'DOT11_CONNECTION_COMPLETION_PARAMETERS', 'uStatus') == self.k['DOT11_CONNECTION_STATUS_CANDIDATE_LIST_EXHAUSTED'] and
+-                self.m.card.commands.count((26, 2)) == before, 'candidate exhaustion issued a firmware join')
+-        self.record('firmware refusal discards early EAPOL, empty BSS cache yields candidate exhaustion without SET_SSID')
++        require(len(m.events) == first + 2 and self.field(done, 'DOT11_CONNECTION_COMPLETION_PARAMETERS', 'uStatus') ==
++                self.k['DOT11_CONNECTION_STATUS_CANDIDATE_LIST_EXHAUSTED'] and len(card.joins) == joins, 'candidate exhaustion issued a firmware join')
++
++    def known_routers(self):
++        # Windows resets the adapter right before it connects, and may ask for the connection while a search is still running.
++        m, k, card = self.m, self.k, self.m.card
++        peer = bytes.fromhex('025031127400')
++        rid = self.request_scan((), directed=False)
++        self.oid('DOT11_CONNECT_REQUEST')
++        first = len(m.events)
++        card.report_bss(AP, 36, -55)
++        card.report_bss(peer, 6, ssid=b'neighbor')
++        self.end_search()
++        require(len(m.events) == first + 3 and self.event('DOT11_SCAN_CONFIRM', first) == (rid, p32(0)), 'a connection during a search did not wait for its end')
++        self.router['rssi'] = -55
++        self.connect(begun=True)
++        self.disconnect()
++        # Nobody has seen the router for two minutes: only our own search finds it. What Windows has seen meanwhile stays in the list.
++        card.ms += 100000
++        rid = self.request_scan('erp', directed=False)
++        card.report_bss(peer, 6, ssid=b'neighbor')
++        require(set(self.finish_scan(rid)) == {peer}, 'a search of the other band')
++        card.ms += 21000
++        first = len(m.events)
++        self.oid('DOT11_CONNECT_REQUEST')
++        require(len(m.events) == first + 1, 'joined a router that nobody has seen for two minutes')
++        card.report_bss(AP, 36, -55)
++        self.end_search()
++        self.connect(begun=True)
++        self.disconnect()
++        require(set(self.bss_cache()) == {AP, peer}, 'our own search changed what Windows has seen')
++        # A protected network is not taken for an open one, nor one with TKIP between it and us.
++        for protection in (b'', bytes.fromhex('30140100000fac020100000fac020100000fac020000'), bytes.fromhex('30140100000fac040100000fac040100000fac010000')):
++            self.oid('DOT11_FLUSH_BSS_LIST')
++            self.look_in_vain(lambda: card.report_bss(AP, 36, -55, protection=protection))
++        self.record('a connection during a search waits for its end; an old router is looked for again; networks with other protection are left alone')
++
++    def mixed_router(self):
++        # A router in WPA/WPA2 mixed mode, driven as 15035 does it: the cipher for what it sends to everybody is never set.
++        m, k, card = self.m, self.k, self.m.card
++        ies = bytes([0, len(SSID)]) + SSID + MIXED
++        self.router.update(phy=0, frequency=2437, rssi=-57, spec=0x1006, ies=ies, rsn=model.MIXED, group='TKIP')
++        self.oid('DOT11_CURRENT_PACKET_FILTER', p32(k['DOT11_PACKET_TYPE_DIRECTED_DATA'] | k['DOT11_PACKET_TYPE_BROADCAST_DATA']))
++        self.configure()
++        rid = self.request_scan(())
++        card.report_bss(AP, 6, protection=MIXED)
++        self.finish_scan(rid)
++        first = MODEL_MAC + AP + b'\x88\x8e' + key_pdu(0x13ca, bytes(range(32)))
++        answer = AP + MODEL_MAC + b'\x88\x8e' + key_pdu(0x030a, bytes(32))
++        self.connect(early=first)
++        self.key(meanwhile=self.wait(20, answer))
++        self.key(pairwise=False, want='INVALID_DATA')
++        self.key(tkip=True, want='INVALID_DATA')
++        self.key(pairwise=False, tkip=True, index=2)
++        incoming = REMOTE + b'\x08\x06' + bytes(46)
++        self.receive(b'\xff' * 6 + incoming, True, 1)
++        self.receive(MODEL_MAC + incoming, True, 2)
++        self.send(REMOTE + MODEL_MAC + incoming[6:])
++        # A frame with a wrong check value. Windows itself decides what follows; the index belongs to a key for everybody only.
++        t = 'DOT11_TKIPMIC_FAILURE_PARAMETERS'
++        for flags, everybody, index in ((4, 1, 2), (0, 0, 0)):
++            card.notify(17, flags=flags)
++            m.pump()
++            _, told = self.event('DOT11_TKIPMIC_FAILURE')
++            require((len(told), self.field(told, t, 'bDefaultKeyFailure', 'B'), self.field(told, t, 'uKeyIndex'), told[k[t + '.PeerMac']:][:6]) ==
++                    (k[t], everybody, index, AP), 'report of a wrong check value')
++        self.key(pairwise=False, tkip=True, index=2, remove=True)
++        self.disconnect()
++        # The same router, but only CCMP is allowed for what it sends to everybody.
++        self.choose('MULTICAST', 'CCMP')
++        self.look_in_vain(lambda: card.report_bss(AP, 6, protection=MIXED))
++        self.choose('AUTHENTICATION', 'RSNA_PSK')
++        self.record('router in WPA/WPA2 mixed mode: CCMP between it and us, TKIP key with check keys for everybody, wrong check values told to Windows')
++
++    def open_router(self):
++        m, k, card = self.m, self.k, self.m.card
++        ies = bytes([0, len(SSID)]) + SSID
++        self.router.update(phy=0, frequency=2437, rssi=-57, spec=0x1006, ies=ies, rsn=b'', group='NONE', cap=0x401)
++        self.choose('AUTHENTICATION', '80211_OPEN')
++        self.oid('DOT11_ASSOCIATION_PARAMS', self.structure('DOT11_ASSOCIATION_PARAMS', True, BSSID=AP))
++        for name in ('UNICAST', 'MULTICAST'):
++            self.choose(name, 'NONE')
++        self.oid('DOT11_FLUSH_BSS_LIST')
++        self.look_in_vain(lambda: card.report_bss(AP, 6, protection=MIXED))
++        rid = self.request_scan(())
++        card.report_bss(AP, 6, protection=b'')
++        self.finish_scan(rid)
++        self.connect()
++        self.key(want='INVALID_STATE')
++        self.receive(MODEL_MAC + REMOTE + b'\x08\x06' + bytes(46), True, 3)
++        self.send(REMOTE + MODEL_MAC + b'\x08\x06' + bytes(46))
++        self.disconnect()
++        self.record('open network: frames in both directions right after the association, no keys; a protected network is not taken for it')
++
++    def written_record(self):
++        # The registry keeps numbers only: no name, no address, no key, not even a part of one.
++        m, card = self.m, self.m.card
++        card.ms += 1000
++        m.pump()
++        magic, run, total, _, _, _, sent, received, _, _ = struct.unpack_from('<10I', m.trail)
++        rows = [struct.unpack_from('<5I', m.trail, 40 + 20 * i) for i in range(min(total, 800))]
++        require((magic, run, m.registry['MochaTrailRun']) == (0x3154574d, 1, 1) and total == len(rows) and received and sent, 'heading of the record')
++        kinds = [row[1] & 255 for row in rows]
++        require(kinds[0] == 9 and set(kinds) >= {1, 4, 6, 8, 11, 12, 16, 17, 18, 20}, f'kinds in the record {sorted(set(kinds))}')
++        require([row[0] for row in rows] == sorted(row[0] for row in rows), 'the record is out of order')
++        connect = self.k['OID_DOT11_CONNECT_REQUEST']
++        require(sum(row[1] & 255 == 1 and row[2] == connect and row[3] == 0 for row in rows) >= 4, 'connection requests in the record')
++        secrets = dict(name=SSID, router=AP, remote=REMOTE, station=MODEL_MAC, key=card.keybytes, check_keys=CHECK_KEYS)
++        for what, value in secrets.items():
++            for data in (value, value[::-1]):
++                require(not any(data[i:i + 4] in m.trail for i in range(len(data) - 3)), f'{what} in the record')
++        self.evidence['record'] = dict(bytes=len(m.trail), rows=total, kinds=sorted(set(kinds)), searched_for=sorted(secrets))
++        (OUT / 'record.bin').write_bytes(m.trail)      # for the script that reads it from the card
++        self.record('record in the registry: heading, order, kinds; no network name, address or key in it')
+ 
+ 
+ def main():
+@@ -686,7 +877,11 @@
+     boots = [net]
+     failure = None
+     try:
+-        for scenario in (net.boot, net.scan, net.configure, net.traffic, net.restricted_scan, net.passive_scan):
++        for scenario in (net.boot, net.scan, net.configure, net.traffic, net.restricted_scan, net.passive_scan, net.known_routers):
++            scenario()
++        mixed = Net(Miniport(abi, options.release_zip, options.link_dir).initialize())
++        boots.append(mixed)
++        for scenario in (mixed.mixed_router, mixed.open_router, mixed.written_record):
+             scenario()
+         # A fresh firmware instance exposes its version only through the genuine CMD1 response.
+         legacy = Net(Miniport(abi, options.release_zip, options.link_dir).initialize())
+--- a/wifi-ndis/tests/power_15035.py
++++ b/wifi-ndis/tests/power_15035.py
+@@ -25,11 +25,13 @@
+         self.releases = []
+         self.cards = []
+         self.wait_period = None
++        self.fail_f1 = None  # what a new card does not carry out
+ 
+     def dispatch(self, cpu, pc, size, unused):
+         name = self.stubs[pc]
+         if name == 'NdisMRegisterMiniportDriver':
+-            self.handlers['PauseHandler'] = self.field(self.arg(3), 'NDIS_MINIPORT_DRIVER_CHARACTERISTICS', 'PauseHandler')
++            for key in ('PauseHandler', 'ShutdownHandlerEx'):
++                self.handlers[key] = self.field(self.arg(3), 'NDIS_MINIPORT_DRIVER_CHARACTERISTICS', key)
+         elif name == 'open_model_bus':
+             require(self.file is None, 'F2 file already referenced')
+             self.opens.append((self.card.ms, self.available))
+@@ -41,6 +43,7 @@
+             elapsed = self.card.ms
+             self.card = Card()
+             self.card.ms = elapsed
++            self.card.fail_f1 = self.fail_f1
+             self.cards.append(self.card)
+             self.file, self.bus = self.alloc(32), self.arg(0)
+             self.put32(self.bus + self.file_offset, self.file)
+@@ -79,8 +82,10 @@
+     net, k = Net(m), m.k
+     hardware = [net.query('DOT11_HARDWARE_PHY_STATE', 1)]
+     m.available = True
+-    confirm, _, _ = net.oid('DOT11_RESET_REQUEST', p32(k['dot11_reset_type_phy_and_mac']) + bytes(6) + b'\1\0', out=8, method='method')
+-    require(confirm[:8] == p32(k['DOT11_STATUS_RESET_CONFIRM']) + p32(k['NDIS_STATUS_SUCCESS']) and m.card.enabled == {1, 2}, 'the reset did not start the chip')
++    def reset():
++        confirm, _, _ = net.oid('DOT11_RESET_REQUEST', p32(k['dot11_reset_type_phy_and_mac']) + bytes(6) + b'\1\0', out=8, method='method')
++        require(confirm[:8] == p32(k['DOT11_STATUS_RESET_CONFIRM']) + p32(k['NDIS_STATUS_SUCCESS']) and m.card.enabled == {1, 2}, 'the reset did not start the chip')
++    reset()
+     hardware.append(net.query('DOT11_HARDWARE_PHY_STATE', 1))
+     states = [body[k['DOT11_PHY_STATE_PARAMETERS.bHardwarePhyState']] for code, _, body in m.events if code == k['NDIS_STATUS_DOT11_PHY_STATE_CHANGED']]
+     require(hardware == [b'\1', b'\1'] and 0 not in states, 'told Windows of a radio that is off')
+@@ -89,13 +94,76 @@
+     m.pump()
+     done = [(rid, body) for code, rid, body in m.events if code == k['NDIS_STATUS_DOT11_SCAN_CONFIRM']]
+     require(done == [(net.request_id, p32(k['NDIS_STATUS_SUCCESS']))], 'no search after the reset')
++    # The same reset comes right before every connection. What was found before stays, for Windows and for the driver.
++    found = net.bss_cache()
++    reset()
++    require(len(m.cards) == 2 and found and net.bss_cache() == found, 'the reset forgot the networks')
++    net.configure()
++    net.connect()
++
++
++def slow_chip():
++    """On the tablet the chip did not start when the radio was switched on again, and stayed off. Now a start that fails is
++    tried again after 2, 4 and 8 s, and three times more after every use of the switch."""
++    m = PowerMiniport(wdk_abi.load())
++    m.available, m.fail_f1 = True, (0x1000e, True)  # the request for the clock
++    m.initialize()
++    net, k = Net(m), m.k
++    def used_after(ms):
++        before = sum(card.d52 for card in m.cards)
++        m.card.ms += ms
++        m.pump()
++        return sum(card.d52 for card in m.cards) > before
++    def started_again():
++        return [(used_after(ms - 1), used_after(1)) for ms in (2000, 4000, 8000)] == [(False, True)] * 3
++    def switch():
++        for state in (b'\0', b'\1'):
++            net.oid('DOT11_NIC_POWER_STATE', state)
++        m.pump()
++    require(dict(m.notes)['MochaStartStep'] == 4 and net.query('DOT11_HARDWARE_PHY_STATE', 1) == b'\1', 'first start')
++    require(started_again() and not used_after(60000), 'the starts after a failed one')
++    switch()
++    require(not used_after(1999) and used_after(1), 'the switch did not begin anew')
++    net.oid('DOT11_SCAN_REQUEST', net.scan_input())  # Windows does not know that the chip is late
++    m.fail_f1 = None
++    require(not used_after(3999) and used_after(1) and m.card.enabled == {1, 2} and m.card.scanid, 'the chip is ready, but was not started, or the search is lost')
++    require(m.releases == [c for c in dict.fromkeys(m.releases)] and len(m.releases) == len(m.cards) - 1, 'F2 not released after every failed start')
++    m.card.scan_report()
++    m.pump()
++    require(m.events[-1] == (k['NDIS_STATUS_DOT11_SCAN_CONFIRM'], net.request_id, p32(k['NDIS_STATUS_SUCCESS'])), 'no search after the late start')
++
++
++def shut_down():
++    """The card loses its power right after this call: nothing may be on its way then, and nothing may follow. After a crash
++    nothing waits."""
++    for action in ('PowerOff', 'BugCheck'):
++        m = PowerMiniport(wdk_abi.load())
++        m.available = True
++        m.initialize()
++        used = m.card.d52, m.card.d53
++        m.start(m.handlers['ShutdownHandlerEx'], [m.adapter, m.k['NdisShutdown' + action]])
++        quiet = m.wait
++        require(bool(quiet) == (action == 'PowerOff'), f'{action}: waited for the wrong end')
++        if quiet:
++            require(not m.signaled[quiet] and m.wait_period == -50000000, 'no wait for the last request, or none with a limit')
++            caller = m.u.context_save()
++            m.pump()
++            require(m.signaled[quiet], 'the worker did not tell that it is done')
++            m.u.context_restore(caller)
++            m.run()
++            require(not m.wait, 'shutdown waits for something else')
++        m.card.notify(5, 0)  # the chip has something to tell
++        m.card.ms += 5000
++        m.pump()
++        require((m.card.d52, m.card.d53) == used, f'{action}: used the bus afterwards')
+ 
+ 
+ def main():
+     if not __debug__:
+         raise RuntimeError('Run with assertions enabled')
+-    wdk_abi.CONSTANTS.extend('STATUS_DEVICE_NOT_READY OID_PNP_SET_POWER NdisDeviceStateD0 NdisDeviceStateD3 OID_DOT11_NIC_POWER_STATE OID_DOT11_HARDWARE_PHY_STATE NDIS_STATUS_DOT11_PHY_STATE_CHANGED OID_DOT11_RESET_REQUEST dot11_reset_type_phy_and_mac DOT11_STATUS_RESET_CONFIRM NDIS_STATUS_ADAPTER_NOT_READY NDIS_STATUS_DOT11_POWER_STATE_INVALID NDIS_STATUS_PAUSED'.split())
++    wdk_abi.CONSTANTS.extend('NdisShutdownPowerOff NdisShutdownBugCheck STATUS_DEVICE_NOT_READY OID_PNP_SET_POWER NdisDeviceStateD0 NdisDeviceStateD3 OID_DOT11_NIC_POWER_STATE OID_DOT11_HARDWARE_PHY_STATE NDIS_STATUS_DOT11_PHY_STATE_CHANGED OID_DOT11_RESET_REQUEST dot11_reset_type_phy_and_mac DOT11_STATUS_RESET_CONFIRM NDIS_STATUS_ADAPTER_NOT_READY NDIS_STATUS_DOT11_POWER_STATE_INVALID NDIS_STATUS_PAUSED'.split())
+     wdk_abi.FIELDS['DOT11_PHY_STATE_PARAMETERS'] = 'bHardwarePhyState bSoftwarePhyState'
++    wdk_abi.FIELDS['NDIS_MINIPORT_DRIVER_CHARACTERISTICS'] += ' ShutdownHandlerEx'
+     m = PowerMiniport(wdk_abi.load()).initialize()
+     net, k = Net(m), m.k
+     checks = []
+@@ -266,7 +334,11 @@
+     checks.append('firmware failure releases F2; reloads after 2, 4 and 8 s, then waits for a software toggle; an association re-arms it')
+     require(all(state[0] == 1 for state in radio_states()), 'told Windows of a radio switch')
+     reset_first()
+-    checks.append('a reset that comes before the first start starts the chip; Windows hears of no radio that is off, before or after')
++    checks.append('a reset that comes before the first start starts the chip; Windows hears of no radio that is off, before or after; a reset keeps the networks')
++    slow_chip()
++    checks.append('a chip that does not start is started again after 2, 4 and 8 s, and three times more after the switch was used')
++    shut_down()
++    checks.append('shutdown returns when the last request has ended, and the bus stays quiet; after a crash nothing waits')
+     report = dict(result='pass', sys_sha256=m.digest, map_sha256=m.map_digest, backend_sha256=m.backend_digest,
+                   boundary='actual ARMNT callbacks, worker, FullMAC, stock image, mw_win_close; modeled kernel, F2 open and SDIO card',
+                   physical_hardware_tested=False, windows_15035_executed=False, checks=checks, bus_open_attempts=m.opens,
+--- a/wifi-ndis/tests/sdbus_abort.py
++++ b/wifi-ndis/tests/sdbus_abort.py
+@@ -19,7 +19,7 @@
+     return (write << 31) | (function << 28) | (address << 9) | data
+ 
+ LAYOUT = {
+-    'MW_WIN_BUS': 'f1.bus.Context f1.function f1.lastStatus cancelled lastStatus',
++    'MW_WIN_BUS': 'f1.bus.Context f1.function f1.lastStatus cancelled lastStatus gate',
+     'SDBUS_REQUEST_PACKET': 'RequestFunction ResponseData ResponseLength Parameters.DeviceCommand.CmdDesc '
+                             'Parameters.DeviceCommand.Argument Parameters.DeviceCommand.Mdl Parameters.DeviceCommand.Length',
+     'SDCMD_DESCRIPTOR': 'Cmd CmdClass TransferDirection TransferType ResponseType',
+@@ -108,10 +108,12 @@
+         self.put32(bus + k['MW_WIN_BUS.f1.bus.Context'], 0x5d0c0000)
+         self.u.mem_write(bus + k['MW_WIN_BUS.f1.function'], bytes([1]))
+         self.put32(bus + k['MW_WIN_BUS.cancelled'], cancelled)
++        self.put32(bus + k['MW_WIN_BUS.gate'], self.alloc(8))
+         byte = self.alloc(4, bytes([value]))
+         self.reply = reply
+         before = len(self.submitted)
+         result = signed(self.start(self.direct, [bus, fn, write, address, byte]))
++        assert not self.passing, 'the gate was not left'
+         return dict(result=result, submitted=self.submitted[before:], value=self.read(byte, 1)[0],
+                     last_status=self.word(bus + k['MW_WIN_BUS.lastStatus']))
+ 
+@@ -169,6 +171,11 @@
+     got = m.call(0, 1, 6, 2, cancelled=1)
+     assert got['result'] == mw['MW_OFFLINE'] and not got['submitted']
+     case('cancelled transport: MW_OFFLINE, nothing sent', got)
++    m.gate_open = False
++    for register, value in ((6, 2), (2, 6)):
++        got = m.call(0, 1, register, value)
++        assert got['result'] == mw['MW_OFFLINE'] and not got['submitted']
++    case('function 2 is losing its power (gate closed): MW_OFFLINE, nothing sent', got)
+ 
+     result = dict(boundary='real ARMNT instructions of the linked F1 transport entry (static direct in sdbus_io.obj) and the '
+                            'shared helper it calls; the linked sdbus.lib SdBusSubmitRequest replaced at its entry; no device, bus driver or Windows',
+--- a/wifi-ndis/tests/wdk_abi.py
++++ b/wifi-ndis/tests/wdk_abi.py
+@@ -44,6 +44,8 @@
+     'DOT11_CIPHER_KEY_MAPPING_KEY_VALUE': 'PeerMacAddr AlgorithmId Direction bDelete usKeyLength ucKey',
+     'DOT11_CIPHER_DEFAULT_KEY_VALUE': 'uKeyIndex AlgorithmId bDelete usKeyLength ucKey',
+     'DOT11_KEY_ALGO_CCMP': 'ucIV48Counter ulCCMPKeyLength ucCCMPKey',
++    'DOT11_KEY_ALGO_TKIP_MIC': 'ucIV48Counter ulTKIPKeyLength ulMICKeyLength ucTKIPMICKeys',
++    'DOT11_TKIPMIC_FAILURE_PARAMETERS': 'bDefaultKeyFailure uKeyIndex PeerMac',
+     'DOT11_EXTSTA_RECV_CONTEXT': 'uPhyId uChCenterFrequency usNumberOfMPDUsReceived lRSSI',
+ }
+ CONSTANTS = '''
+@@ -67,9 +69,10 @@
+ OID_DOT11_CIPHER_KEY_MAPPING_KEY OID_DOT11_CIPHER_DEFAULT_KEY OID_DOT11_FLUSH_BSS_LIST OID_DOT11_MULTICAST_LIST
+ OID_GEN_MEDIA_CONNECT_STATUS NdisMediaStateConnected NdisMediaStateDisconnected
+ DOT11_PACKET_TYPE_DIRECTED_DATA DOT11_PACKET_TYPE_BROADCAST_DATA DOT11_PACKET_TYPE_MULTICAST_DATA
+-DOT11_DIR_BOTH DOT11_CIPHER_ALGO_CCMP DOT11_CIPHER_ALGO_NONE DOT11_AUTH_ALGO_RSNA_PSK DOT11_AUTH_ALGO_80211_OPEN
++DOT11_DIR_BOTH DOT11_CIPHER_ALGO_CCMP DOT11_CIPHER_ALGO_TKIP DOT11_CIPHER_ALGO_NONE DOT11_AUTH_ALGO_RSNA_PSK DOT11_AUTH_ALGO_80211_OPEN
+ dot11_BSS_type_infrastructure dot11_scan_type_active dot11_scan_type_passive dot11_scan_type_auto dot11_scan_type_forced
+ dot11_phy_type_any dot11_phy_type_erp dot11_phy_type_ofdm dot11_assoc_state_auth_assoc
++NDIS_STATUS_DOT11_TKIPMIC_FAILURE OID_802_3_MULTICAST_LIST OID_GEN_CURRENT_PACKET_FILTER
+ DOT11_ASSOC_STATUS_SUCCESS DOT11_CONNECTION_STATUS_SUCCESS DOT11_CONNECTION_STATUS_FAILURE
+ DOT11_CONNECTION_STATUS_CANDIDATE_LIST_EXHAUSTED DOT11_ASSOC_STATUS_DISASSOCIATED_BY_OS
+ '''.split()

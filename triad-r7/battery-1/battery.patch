@@ -1,0 +1,107 @@
+diff --git a/touch/vhf/driver.c b/touch/vhf/driver.c
+index e8e2b2d..d28b81e 100644
+--- a/touch/vhf/driver.c
++++ b/touch/vhf/driver.c
+@@ -3,6 +3,7 @@
+ #include <vhf.h>
+ #include "poll.h"
+ #include "keydev.h"
++#include "batdev.h"
+ 
+ /* This GUID and variable are shared with the firmware runtime service. */
+ static GUID mocha_guid = { 0x885735a1, 0xb302, 0x48d0,
+@@ -23,6 +24,7 @@ typedef struct _MOCHA_DEVICE {
+     MOCHA_KEYDEV keys;
+     BOOLEAN own;        /* the driver reads the touch chip itself, not the firmware */
+     ULONG skipped;
++    MOCHA_BATDEV battery;
+ } MOCHA_DEVICE, *PMOCHA_DEVICE;
+ 
+ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(MOCHA_DEVICE, MochaContext)
+@@ -36,6 +38,9 @@ EVT_WDF_DEVICE_D0_EXIT MochaD0Exit;
+ EVT_WDF_TIMER MochaTimer;
+ EVT_VHF_ASYNC_OPERATION MochaGetFeature;
+ EVT_WDFDEVICE_WDM_IRP_PREPROCESS MochaControl;
++EVT_WDF_DEVICE_SELF_MANAGED_IO_INIT MochaSelfManagedInit;
++EVT_WDF_DEVICE_SELF_MANAGED_IO_CLEANUP MochaSelfManagedCleanup;
++EVT_WDF_TIMER MochaBatteryTimer;
+ 
+ static ULONG clock_units(ULONG divisor)
+ {
+@@ -99,6 +104,7 @@ NTSTATUS MochaControl(WDFDEVICE wdf_device, PIRP irp)
+     PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(irp);
+     NTSTATUS status = STATUS_BUFFER_TOO_SMALL;
+     if (stack->Parameters.DeviceIoControl.IoControlCode != IOCTL_MOCHA_GET_STATS) {
++        if (mocha_batdev_control(&MochaContext(wdf_device)->battery, irp, &status)) return status;
+         IoSkipCurrentIrpStackLocation(irp);
+         return WdfDeviceWdmDispatchPreprocessedIrp(wdf_device, irp);
+     }
+@@ -209,6 +215,7 @@ NTSTATUS MochaPrepare(WDFDEVICE wdf_device, WDFCMRESLIST raw, WDFCMRESLIST trans
+     } else {
+         /* Without the keys the touch screen still works. The reason is in the notes. */
+         (void)mocha_keydev_create(&device->keys, wdf_device);
++        mocha_batdev_open(&device->battery);
+     }
+     return status;
+ }
+@@ -218,6 +225,7 @@ NTSTATUS MochaRelease(WDFDEVICE wdf_device, WDFCMRESLIST translated)
+     PMOCHA_DEVICE device = MochaContext(wdf_device);
+     UNREFERENCED_PARAMETER(translated);
+     mocha_keydev_destroy(&device->keys);
++    mocha_batdev_close(&device->battery);
+     if (device->vhf) {
+         VhfDelete(device->vhf, TRUE);
+         device->vhf = NULL;
+@@ -247,6 +255,7 @@ NTSTATUS MochaD0Entry(WDFDEVICE wdf_device, WDF_POWER_DEVICE_STATE previous)
+     device->poll.stats.running = 1;
+     publish(device);
+     WdfTimerStart(device->timer, WDF_REL_TIMEOUT_IN_MS(1));
++    mocha_batdev_start(&device->battery);
+     WdfWaitLockRelease(device->lock);
+     return STATUS_SUCCESS;
+ }
+@@ -266,9 +275,27 @@ NTSTATUS MochaD0Exit(WDFDEVICE wdf_device, WDF_POWER_DEVICE_STATE target)
+     mocha_keydev_stop(&device->keys);
+     mocha_stop(&device->poll, clock_units(10000), emit_report, device);
+     publish(device);
++    mocha_batdev_stop(&device->battery);
+     return STATUS_SUCCESS;
+ }
+ 
++/* The battery is a guest on this device. Whatever goes wrong with it, touch screen and keys work. */
++NTSTATUS MochaSelfManagedInit(WDFDEVICE wdf_device)
++{
++    mocha_batdev_attach(&MochaContext(wdf_device)->battery);
++    return STATUS_SUCCESS;
++}
++
++VOID MochaSelfManagedCleanup(WDFDEVICE wdf_device)
++{
++    mocha_batdev_detach(&MochaContext(wdf_device)->battery);
++}
++
++VOID MochaBatteryTimer(WDFTIMER timer)
++{
++    mocha_batdev_round(&MochaContext((WDFDEVICE)WdfTimerGetParentObject(timer))->battery);
++}
++
+ NTSTATUS MochaDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
+ {
+     WDF_PNPPOWER_EVENT_CALLBACKS power;
+@@ -284,6 +311,8 @@ NTSTATUS MochaDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
+     power.EvtDeviceReleaseHardware = MochaRelease;
+     power.EvtDeviceD0Entry = MochaD0Entry;
+     power.EvtDeviceD0Exit = MochaD0Exit;
++    power.EvtDeviceSelfManagedIoInit = MochaSelfManagedInit;
++    power.EvtDeviceSelfManagedIoCleanup = MochaSelfManagedCleanup;
+     WdfDeviceInitSetPnpPowerEventCallbacks(init, &power);
+     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, MOCHA_DEVICE);
+     attributes.ExecutionLevel = WdfExecutionLevelPassive;
+@@ -317,6 +346,7 @@ NTSTATUS MochaDeviceAdd(WDFDRIVER driver, PWDFDEVICE_INIT init)
+         timer.UseHighResolutionTimer = FALSE;
+         status = WdfTimerCreate(&timer, &attributes, &device->timer);
+     }
++    if (NT_SUCCESS(status)) (void)mocha_batdev_create(&device->battery, wdf_device, MochaBatteryTimer);
+     return status;
+ }
+ 

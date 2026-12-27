@@ -232,3 +232,10 @@ OK: 10+9 publisher scenarios, 60 observer runs, 41 mutations rejected; raw 81425
 **下一步的建议：** 镜像不用改。下一次上板改成冷启动进 fastboot：先长按电源完全关机，再按组合键开机进 fastboot。如果冷启动后触摸行恢复成 `MTCH reader ready`、GIC 那一行也不再报错，就支持"热重启留下的状态"这个解释；但仍然只能算支持，不算证明。
 
 **冷启动重测（18:48）：** 触摸行恢复成 `MTCH reader ready`，GIC 那一行也正常，探测完整跑完。这支持"从运行中的 Android 热重启进 fastboot 会留下不同状态"的解释，但仍不算证明。以后上板一律关机后按组合键进 fastboot，不用 `adb reboot bootloader`。
+
+**原因查清（【离线】2026-12-24，核对源码）：** 两行报错是同一件事，只有触摸供电这一个原因。
+
+- 复位不会改变电源芯片的 LDO3。那次安卓把它开在了 3.3 V 以外的电压，`../../touch-platform/mocha_touch_platform.c` 的 `prepare_rail()` 只接受「关着」或「3.3 V」，所以返回 `-ERANGE`。
+- `mocha_av_board_matches()`（`../../av-pe-r6/board/board_guard.h`）的最后一个条件是触摸已经就绪。触摸没就绪，`winacpi_read_resources()` 就不认这块板，于是打印 GIC 那一行。
+- 所以设备树和中断控制器没有问题，上面「写坏了设备树副本」的推断不成立。
+- 处理办法见 `../boot-merge-2/README.md` 的「不断电再进 Windows」。还没有上板验证，上板仍然一律从断电状态进 fastboot，除非那次测试专门测这一点。

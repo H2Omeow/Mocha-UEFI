@@ -1,0 +1,26 @@
+--- a/menu.c
++++ b/menu.c
+@@ -42,6 +42,7 @@
+ #include <power/pmic.h>
+ #include "merge.h"
+ #include "menu_assets.h"
++#include "mocha_panel.h"
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
+@@ -282,6 +283,7 @@
+ 
+ static void mm_reset_with(u32 mode)
+ {
++	mocha_menu_panel_off();
+ 	writel((readl((void *)PMC_SCRATCH0) & ~BOOT_MODES) | mode, (void *)PMC_SCRATCH0);
+ 	writel(readl((void *)PMC_CNTRL) | MAIN_RST, (void *)PMC_CNTRL);
+ 	for (;;)
+@@ -307,6 +309,7 @@
+ static void mm_off(void)
+ {
+ 	mocha_menu_choice = OFF;
++	mocha_menu_panel_off();	/* if the tablet then stays on, the menu does too, but in the dark, and Android starts by itself */
+ 	sysreset_walk(SYSRESET_POWER_OFF);
+ 	udelay(OFF_US);
+ }

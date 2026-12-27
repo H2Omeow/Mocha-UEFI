@@ -1,0 +1,24 @@
+--- a/drivers/video/tegra/dsi.c
++++ b/drivers/video/tegra/dsi.c
+@@ -27,6 +27,7 @@
+ #include "dc.h"
+ #include "dsi.h"
+ #include "mipi-phy.h"
++#include "mocha_panel.h"
+ 
+ /* List of supported DSI bridges */
+ enum {
+@@ -1061,8 +1062,12 @@
+ 
+ 	/*
+ 	 * The boot loader may still be sending a picture. Stop it before the
+-	 * other link, the clocks and the panel are touched.
++	 * other link, the clocks and the panel are touched. First of all the
++	 * panel goes to sleep, over both links as the boot loader set them up:
++	 * cut off with a picture on, it would keep that as a ghost.
+ 	 */
++	if (dev_read_bool(dev, "nvidia,ganged-mode"))
++		mocha_menu_panel_sleep();
+ 	reset_assert(&reset_ctl);
+ 
+ 	tegra_dsi_ganged_probe(dev);

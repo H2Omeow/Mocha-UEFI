@@ -1,0 +1,405 @@
+diff --git a/wifi/fullmac.c b/wifi/fullmac.c
+index aaad2c7..229a373 100644
+--- a/wifi/fullmac.c
++++ b/wifi/fullmac.c
+@@ -13,7 +13,9 @@
+ #define WLC_DISASSOC 52u
+ #define LINK_DOWN_MS 500u   /* how long the stock driver waits for the end of a connection before it begins the next one */
+ #define WL_SCANFLAGS_PASSIVE 0x01u
++#define WLC_GET_RSSI 127u
+ #define WLC_GET_VALID_CHANNELS 217u
++#define BSS_RSSI_ON_CHANNEL 4u /* wlioctl.h WL_BSS_FLAGS_RSSI_ONCHANNEL, in the byte "flags" */
+ #define FRAMECTRL 0x1000du  /* F1 SBSDIO_FUNC1_FRAMECTRL; bit 0 terminates the current read frame, bit 1 the write frame */
+ #define WF_TERM 2u          /* SFC_WF_TERM */
+ #define WFRAMEBCLO 0x10019u /* F1 write frame byte count, low and high */
+@@ -130,7 +132,7 @@ static mw_result scan_event(struct mw_fullmac *f,const mw_u8 *p,unsigned n,mw_u3
+         }
+         fill(&b,0,sizeof(b)); copy(b.bssid,p+8,6); b.ssid.length=p[18]; copy(b.ssid.bytes,p+19,p[18]);
+         b.beacon_period=le16(p+14); b.capability=le16(p+16); b.channel=scan_result_channel(f,p);
+-        b.rssi_dbm=(short)le16(p+78); b.ies=p+off; b.ie_size=ielen;
++        b.rssi_dbm=(short)le16(p+78); b.on_channel=(p[96]&BSS_RSSI_ON_CHANNEL)!=0; b.ies=p+off; b.ie_size=ielen;
+         if(b.channel && f->cb.bss && (!f->scan_ssid.length ||
+            (b.ssid.length==f->scan_ssid.length && equal(b.ssid.bytes,f->scan_ssid.bytes,b.ssid.length)))) f->cb.bss(f->cb.context,&b);
+         total-=len; p+=len;
+@@ -576,6 +578,14 @@ mw_result mw_radio(struct mw_fullmac *f,int on)
+     if(!on) TRY(mw_idle(f));
+     return control(f,on?WLC_UP:WLC_DOWN,1,value,sizeof(value));
+ }
++/* wl_cfg80211_get_station(): scb_val_t, a value and an address; a station leaves both empty. */
++mw_result mw_signal(struct mw_fullmac *f,int *rssi_dbm)
++{
++    mw_u8 scb[12]={0}; int value; if(!f || f->phase!=MW_PHASE_ASSOCIATED) return MW_OFFLINE;
++    TRY(control(f,WLC_GET_RSSI,0,scb,sizeof(scb))); if(f->length<4) return MW_FORMAT;
++    value=(int)le32(f->control); if(value>=0 || value<-127) return MW_FORMAT;
++    *rssi_dbm=value; return MW_OK;
++}
+ mw_result mw_set_key(struct mw_fullmac *f,const struct mw_key *k)
+ {
+     mw_u8 key[164]={0}; mw_result r;
+diff --git a/wifi/fullmac.h b/wifi/fullmac.h
+index be0db3f..5f05579 100644
+--- a/wifi/fullmac.h
++++ b/wifi/fullmac.h
+@@ -22,6 +22,7 @@ struct mw_bss {
+     struct mw_ssid ssid; mw_u8 bssid[6]; unsigned channel, beacon_period, capability;
+     int rssi_dbm; const mw_u8 *ies; unsigned ie_size;
+     unsigned tsf_valid; unsigned long long tsf; /* Stock escan BSS v109 omits TSF. */
++    unsigned on_channel; /* rssi_dbm was measured on the channel of the router itself, not beside it */
+ };
+ struct mw_join_params {
+     struct mw_ssid ssid; mw_u8 bssid[6]; /* all zero means any BSSID */
+@@ -83,6 +84,8 @@ mw_result mw_disconnect(struct mw_fullmac *);
+ mw_result mw_idle(struct mw_fullmac *);
+ /* The radio off (after mw_idle()) or on again while the firmware goes on running. */
+ mw_result mw_radio(struct mw_fullmac *, int on);
++/* How strong the router of the connection is received now, in dBm. MW_FORMAT: the firmware has no value yet. */
++mw_result mw_signal(struct mw_fullmac *, int *rssi_dbm);
+ mw_result mw_set_key(struct mw_fullmac *, const struct mw_key *);
+ mw_result mw_set_port(struct mw_fullmac *, int authorized);
+ mw_result mw_send_ethernet(struct mw_fullmac *, const mw_u8 *ethernet, unsigned size);
+diff --git a/wifi/model.py b/wifi/model.py
+index 59f35f4..3ffdd8f 100644
+--- a/wifi/model.py
++++ b/wifi/model.py
+@@ -33,7 +33,7 @@ class Io(C.Structure): _fields_ = [('ctx',V),('direct',CMD52),('extended',CMD53)
+ class Bus(C.Structure): _fields_ = [('io',Io),('enable',Enable),('delay',Delay),('now',Now)]
+ class Firmware(C.Structure): _fields_ = [('code',P),('nvram',P),('code_size',U),('nvram_size',U)]
+ class Ssid(C.Structure): _fields_ = [('length',U),('bytes',Byte*32)]
+-class Bss(C.Structure): _fields_ = [('ssid',Ssid),('bssid',Byte*6),('channel',U),('beacon',U),('cap',U),('rssi',I),('ies',P),('ie_size',U),('tsf_valid',U),('tsf',C.c_ulonglong)]
++class Bss(C.Structure): _fields_ = [('ssid',Ssid),('bssid',Byte*6),('channel',U),('beacon',U),('cap',U),('rssi',I),('ies',P),('ie_size',U),('tsf_valid',U),('tsf',C.c_ulonglong),('on_channel',U)]
+ class Join(C.Structure): _fields_ = [('ssid',Ssid),('bssid',Byte*6),('security',U),('ies',P),('ie_size',U),('channel',U)]
+ class Key(C.Structure): _fields_ = [('index',U),('pairwise',U),('remove',U),('peer',Byte*6),('ccmp',Byte*16),('pn',Byte*6),('has_pn',U),('tkip',U),('mic',Byte*16)]
+ OnBss=C.CFUNCTYPE(None,V,C.POINTER(Bss)); OnScan=C.CFUNCTYPE(None,V,I); OnLink=C.CFUNCTYPE(None,V,I,P,U,U)
+@@ -279,11 +279,14 @@ class Card:
+             if cmd==217:
+                 assert not flags&2 and payload==struct.pack('<I',64)+bytes(256)
+                 answer=self.valid_reply if self.valid_reply is not None else struct.pack('<I',len(self.valid_channels))+b''.join(struct.pack('<I',ch) for ch in self.valid_channels)
++            if cmd==127: # scb_val_t; 0: no value yet
++                assert not flags&2 and payload==bytes(12); answer=struct.pack('<i',self.signal)+bytes(8)
+             if cmd==134: self.wsec=struct.unpack('<I',payload)[0]
+             if cmd==26: self.joined(payload)
+         if not self.drop:
+             self.enqueue(0,struct.pack('<4I',cmd,len(answer),flags,0)+answer)
+             for tell in later: tell()
++    signal=0
+     def waited(self,us):
+         self.ms+=(us+999)//1000
+         if self.due is not None and self.ms>=self.due: self.due=None; self.notify(16,flags=0,reason=3)
+diff --git a/wifi-ndis/oids.c b/wifi-ndis/oids.c
+index 673ce71..9940a36 100644
+--- a/wifi-ndis/oids.c
++++ b/wifi-ndis/oids.c
+@@ -18,8 +18,8 @@ static BOOLEAN header(IO *io,ULONG n){if(io->in<sizeof(NDIS_OBJECT_HEADER))retur
+ static NDIS_STATUS need(IO *io,ULONG n){io->needed=n;return NDIS_STATUS_INVALID_LENGTH;}
+ static NDIS_STATUS input_list(IO *io,ULONG obj,ULONG off,ULONG stride,ULONG max,ULONG *count){COUNTED h;if(io->in<off)return need(io,off);if(!header(io,obj))return NDIS_STATUS_INVALID_DATA;CP(&h,io->buf,sizeof(h));if(h.count>max)return NDIS_STATUS_INVALID_DATA;if(!extent(io->in,off,h.count,stride))return need(io,off+h.count*stride);*count=h.count;io->read=off+h.count*stride;return NDIS_STATUS_SUCCESS;}
+ static NDIS_STATUS enum_bss(STA *s,IO *io){DOT11_BYTE_ARRAY arr={0};DOT_HDR(&arr);const ULONG base=FIELD_OFFSET(DOT11_BYTE_ARRAY,ucBuffer),head=FIELD_OFFSET(DOT11_BSS_ENTRY,ucBuffer);LARGE_INTEGER now;KeQuerySystemTime(&now);ULONG used=0,total=0;
+- for(ULONG i=0;i<s->visibleN;i++){STA_BSS *b=&s->bss[s->cacheIndex][i];if(now.QuadPart>(LONGLONG)b->host+1200000000ll)continue;ULONG size=head+b->ieLen;total+=size;if(io->out<base+used+size)continue;
+-  DOT11_BSS_ENTRY item={0};item.uPhyId=b->channel>14;item.PhySpecificInfo.uChCenterFrequency=sta_frequency(b->channel);CP(item.dot11BSSID,b->mac,6);item.dot11BSSType=dot11_BSS_type_infrastructure;item.lRSSI=b->rssi;item.uLinkQuality=b->rssi<=-100?0:b->rssi>=-50?100:2*(b->rssi+100);item.bInRegDomain=TRUE;item.usBeaconPeriod=(USHORT)b->interval;item.ullTimestamp=b->tsf;item.ullHostTimestamp=b->host;item.usCapabilityInformation=(USHORT)b->cap;item.uBufferLength=b->ieLen;
++ for(ULONG i=0;i<s->visibleN;i++){STA_BSS *b=&s->bss[s->cacheIndex][i];if(now.QuadPart>(LONGLONG)b->host+1200000000ll)continue;LONG rssi=s->linked&&s->signalLive&&EQ(b->mac,s->peer.mac,6)?s->peer.rssi:b->rssi;ULONG size=head+b->ieLen;total+=size;if(io->out<base+used+size)continue;
++  DOT11_BSS_ENTRY item={0};item.uPhyId=b->channel>14;item.PhySpecificInfo.uChCenterFrequency=sta_frequency(b->channel);CP(item.dot11BSSID,b->mac,6);item.dot11BSSType=dot11_BSS_type_infrastructure;item.lRSSI=rssi;item.uLinkQuality=StaQuality(rssi);item.bInRegDomain=TRUE;item.usBeaconPeriod=(USHORT)b->interval;item.ullTimestamp=b->tsf;item.ullHostTimestamp=b->host;item.usCapabilityInformation=(USHORT)b->cap;item.uBufferLength=b->ieLen;
+   CP(io->buf+base+used,&item,head);if(b->ieLen)CP(io->buf+base+used+head,b->ie,b->ieLen);used+=size;
+  }io->needed=base+total;if(io->out<base)return NDIS_STATUS_BUFFER_OVERFLOW;arr.uNumOfBytes=used;arr.uTotalNumOfBytes=total;CP(io->buf,&arr,base);io->written=base+used;return used==total?NDIS_STATUS_SUCCESS:NDIS_STATUS_BUFFER_OVERFLOW;}
+ /* The legacy DOT11 filter OID uses different bits from OID_GEN_CURRENT_PACKET_FILTER. */
+diff --git a/wifi-ndis/sta.h b/wifi-ndis/sta.h
+index 089259d..9e1617e 100644
+--- a/wifi-ndis/sta.h
++++ b/wifi-ndis/sta.h
+@@ -23,11 +23,12 @@
+ #define EQ(a,b,n) (RtlCompareMemory((a),(b),(n))==(n))
+ #define CP(d,s,n) RtlCopyMemory((d),(s),(n))
+ #define Z(p) RtlZeroMemory((p),sizeof(*(p)))
+-typedef struct { struct mw_ssid ssid; UCHAR mac[6]; ULONG channel,cap,interval,ieLen; LONG rssi; ULONGLONG tsf,host; BOOLEAN tsfValid; UCHAR ie[STA_MAX_IE]; } STA_BSS;
++typedef struct { struct mw_ssid ssid; UCHAR mac[6]; ULONG channel,cap,interval,ieLen; LONG rssi,weakest; ULONG heard; /* in one search: how often, and the weakest value */ ULONGLONG tsf,host; BOOLEAN tsfValid,ownChannel; UCHAR ie[STA_MAX_IE]; } STA_BSS;
+ typedef struct { ULONG autoconfig,phy,desiredPhy,keyIndex,unreachable,bssType,auth,uc,mc[2],mcN; BOOLEAN hidden,excludeUnenc,stream; struct mw_ssid ssid; UCHAR target[6],assocTarget[6],excluded[STA_MAX_EXCLUDE][6]; ULONG excludedN,exemptN,ieLen; DOT11_PRIVACY_EXEMPTION exempt[STA_MAX_EXEMPT]; UCHAR ie[STA_MAX_IE]; } STA_CONFIG;
+ typedef struct {NDIS_HANDLE handle,rxPool; KSPIN_LOCK lock; KEVENT wake,drained,quiet; HANDLE thread; volatile LONG stop,removed,paused,ready,hw; BOOLEAN retryStart,radioPresent; UCHAR restarts; ULONGLONG retryAfter; NDIS_STATUS radioStatus; ULONG notedStep; LONG notedResult;
+  PNDIS_OID_REQUEST oid; PNET_BUFFER_LIST txHead,txTail; ULONG txN; ULONGLONG owed; /* until when a key waits for our answer to the router */ PDEVICE_OBJECT pdo,lower; MW_WIN_BUS bus; struct mw_transport io; struct mw_fullmac *fm; struct mw_firmware fw; UCHAR *nvram; UCHAR mac[6];
+  ULONG group,groupIndex; /* cipher and key of what the router sends to everybody */ UCHAR toldTx,toldRx;
++ ULONGLONG signalTime; ULONG toldQuality; LONG notedSignal; BOOLEAN signalLive,signalRefused; /* of this connection: peer.rssi is newer than the search; the firmware does not tell */
+  STA_CONFIG cfg; STA_BSS bss[2][STA_MAX_BSS],peer; ULONG cacheIndex,bssN,visibleN,observedN,filter,lookahead,mcastN; UCHAR mcast[STA_MAX_MCAST][6]; ULONG seq,scanCmd,joinCmd; BOOLEAN scanning,joining,seeking,sought,associating,linked,authorized,disconnecting,pairKey,swOn; PVOID scanId; struct mw_ssid scanSsid; unsigned scanBands; BOOLEAN scanPassive; UCHAR scanBssid[6]; ULONG64 scanTime,joinTime,linkTime; NDIS_DEVICE_POWER_STATE power;
+  int linkPending; UCHAR eventPeer[6]; ULONG eventStatus,eventReason; BOOLEAN scanPending; mw_result scanResult,fault;
+  UCHAR reqIE[STA_MAX_IE],respIE[STA_MAX_IE],joinIE[STA_MAX_IE]; unsigned reqLen,respLen,joinLen,reassoc; UCHAR eth[STA_ETH_MAX],wlan[STA_WIFI_MAX]; UCHAR early[2][STA_ETH_MAX]; unsigned earlyN,earlyLen[2];
+@@ -44,7 +45,7 @@ void StaReceive(void *,const mw_u8 *,unsigned); NDIS_STATUS StaTransmit(STA *,PN
+ /* One line of the record that ../triad-r7/wifi-connect/trail.py reads: numbers only, never a name, an address or a key. */
+ enum { TRAIL_REQUEST=1, TRAIL_TOLD=4, TRAIL_START=6, TRAIL_PAUSE, TRAIL_RESTART, TRAIL_INIT, TRAIL_HALT, TRAIL_SENT, TRAIL_RECEIVED, TRAIL_BUS,
+        TRAIL_REFUSED=MW_NOTE_REFUSED, TRAIL_EVENT=MW_NOTE_EVENT, TRAIL_FOUND, TRAIL_CHOSEN, TRAIL_FAULT, TRAIL_SOUGHT,
+-       TRAIL_CHIP=MW_NOTE_CHIP };
++       TRAIL_CHIP=MW_NOTE_CHIP, TRAIL_HEARD, TRAIL_SIGNAL };
+ void StaTrail(ULONG kind,ULONG a,ULONG b,ULONG c);
+-NDIS_STATUS StaPower(STA *,BOOLEAN); NDIS_STATUS StaSwitch(STA *,BOOLEAN); void StaIdle(STA *,ULONG reason); void StaLinkState(STA *); void StaLinkEnd(STA *,ULONG); void StaRadioState(STA *);
++NDIS_STATUS StaPower(STA *,BOOLEAN); NDIS_STATUS StaSwitch(STA *,BOOLEAN); void StaIdle(STA *,ULONG reason); void StaLinkState(STA *); unsigned StaQuality(LONG rssi); void StaLinkEnd(STA *,ULONG); void StaRadioState(STA *);
+ #endif
+diff --git a/wifi-ndis/station.c b/wifi-ndis/station.c
+index a2de0f5..f229676 100644
+--- a/wifi-ndis/station.c
++++ b/wifi-ndis/station.c
+@@ -12,12 +12,12 @@ static ULONG result_in(NDIS_STATUS code,const ULONG *p)
+  }
+  return 0;
+ }
+-void StaInd(STA *s,NDIS_STATUS code,void *data,ULONG len,PVOID id){if(!s->ready||s->stop||s->removed)return;StaTrail(TRAIL_TOLD,(ULONG)code,result_in(code,data),s->visibleN<<8|s->bssN);NDIS_STATUS_INDICATION i={0};HDR(&i,NDIS_OBJECT_TYPE_STATUS_INDICATION,1,NDIS_SIZEOF_STATUS_INDICATION_REVISION_1);i.SourceHandle=s->handle;i.StatusCode=code;i.StatusBuffer=data;i.StatusBufferSize=len;i.RequestId=id;NdisMIndicateStatusEx(s->handle,&i);}
++void StaInd(STA *s,NDIS_STATUS code,void *data,ULONG len,PVOID id){if(!s->ready||s->stop||s->removed)return;if(code!=NDIS_STATUS_DOT11_LINK_QUALITY)StaTrail(TRAIL_TOLD,(ULONG)code,result_in(code,data),s->visibleN<<8|s->bssN);NDIS_STATUS_INDICATION i={0};HDR(&i,NDIS_OBJECT_TYPE_STATUS_INDICATION,1,NDIS_SIZEOF_STATUS_INDICATION_REVISION_1);i.SourceHandle=s->handle;i.StatusCode=code;i.StatusBuffer=data;i.StatusBufferSize=len;i.RequestId=id;NdisMIndicateStatusEx(s->handle,&i);}
+ void StaLinkState(STA *s){NDIS_LINK_STATE link={0};HDR(&link,NDIS_OBJECT_TYPE_DEFAULT,1,NDIS_SIZEOF_LINK_STATE_REVISION_1);link.MediaConnectState=s->linked?MediaConnectStateConnected:MediaConnectStateDisconnected;link.MediaDuplexState=MediaDuplexStateHalf;link.XmitLinkSpeed=link.RcvLinkSpeed=NDIS_LINK_SPEED_UNKNOWN;link.PauseFunctions=NdisPauseFunctionsUnsupported;StaInd(s,NDIS_STATUS_LINK_STATE,&link,sizeof(link),NULL);}
+ /* The hardware state is that of a radio switch on the computer. The tablet has none, so it is always on, also while the
+    chip is not running (OID_DOT11_HARDWARE_PHY_STATE). The WLAN service refuses every search after it was told "off". */
+ void StaRadioState(STA *s){DOT11_PHY_STATE_PARAMETERS state={0};DOT_HDR(&state);state.uPhyId=DOT11_PHY_ID_ANY;state.bHardwarePhyState=TRUE;state.bSoftwarePhyState=s->swOn;StaInd(s,NDIS_STATUS_DOT11_PHY_STATE_CHANGED,&state,sizeof(state),NULL);}
+-static unsigned quality(LONG rssi){return rssi<=-100?0:rssi>=-50?100:(unsigned)(2*(rssi+100));}
++unsigned StaQuality(LONG rssi){return rssi<=-100?0:rssi>=-50?100:(unsigned)(2*(rssi+100));}
+ static BOOLEAN in_scan_scope(STA *s, unsigned channel, const UCHAR mac[6], const struct mw_ssid *ssid)
+ {
+  unsigned band = channel <= 14 ? MW_SCAN_BAND_2G : MW_SCAN_BAND_5G;
+@@ -35,6 +35,7 @@ static void bss_event(void *arg, const struct mw_bss *b)
+  STA_BSS *batch = s->bss[s->cacheIndex ^ 1];
+  ULONG pos = 0;
+  while (pos < s->observedN && !EQ(batch[pos].mac,b->bssid,6)) ++pos;
++ BOOLEAN again = pos < s->observedN && batch[pos].ssid.length == b->ssid.length && EQ(batch[pos].ssid.bytes,b->ssid.bytes,b->ssid.length);
+  if (pos == STA_MAX_BSS) {
+   pos = 0;
+   for (ULONG i = 1; i < s->observedN; ++i) if (batch[i].host < batch[pos].host) pos = i;
+@@ -42,8 +43,15 @@ static void bss_event(void *arg, const struct mw_bss *b)
+  LARGE_INTEGER now;
+  KeQuerySystemTime(&now);
+  STA_BSS *e = batch + pos;
+- e->ssid=b->ssid; CP(e->mac,b->bssid,6); e->channel=b->channel; e->cap=b->capability;
+- e->interval=b->beacon_period; e->rssi=b->rssi_dbm; e->tsfValid=!!b->tsf_valid;
++ /* A search hears one router several times, on its channel and, much weaker, on those beside it. As in brcmf_compare_update_same_bss()
++    a value from its own channel comes first, then the stronger one; what is heard last says nothing. */
++ BOOLEAN own = b->on_channel != 0;
++ BOOLEAN keep = again && (e->ownChannel != own ? e->ownChannel : e->channel == b->channel && e->rssi > b->rssi_dbm);
++ if (!again) { e->heard=0; e->weakest=b->rssi_dbm; }
++ e->heard++; if (b->rssi_dbm < e->weakest) e->weakest=b->rssi_dbm;
++ if (!keep) { e->channel=b->channel; e->rssi=b->rssi_dbm; e->ownChannel=own; }
++ e->ssid=b->ssid; CP(e->mac,b->bssid,6); e->cap=b->capability;
++ e->interval=b->beacon_period; e->tsfValid=!!b->tsf_valid;
+  e->tsf=e->tsfValid?b->tsf:0; e->host=now.QuadPart; e->ieLen=b->ie_size;
+  if (e->ieLen) CP(e->ie,b->ies,e->ieLen);
+ }
+@@ -66,6 +74,29 @@ static void publish_scan(STA *s)
+  s->bssN = total;
+  s->cacheIndex ^= 1;
+ }
++/* NDIS_STATUS_DOT11_LINK_QUALITY: shortly after the association, and again when the quality has changed clearly. */
++#define STA_SIGNAL_PERIOD 50000000ull /* 5 s */
++#define STA_QUALITY_STEP 6u /* 3 dB */
++static void tell_signal(STA *s,BOOLEAN first)
++{
++ typedef struct {DOT11_LINK_QUALITY_PARAMETERS p;DOT11_LINK_QUALITY_ENTRY entry;} REPORT;
++ unsigned q=StaQuality(s->peer.rssi),was=s->toldQuality;
++ if(!first&&(q>was?q-was:was-q)<STA_QUALITY_STEP)return;
++ LONG moved=s->peer.rssi-s->notedSignal;
++ if(first||moved>=10||moved<=-10){s->notedSignal=s->peer.rssi;StaTrail(TRAIL_SIGNAL,(ULONG)s->peer.rssi,q,first);}
++ s->toldQuality=q;REPORT r={0};DOT_HDR(&r.p);r.p.uLinkQualityListSize=1;r.p.uLinkQualityListOffset=FIELD_OFFSET(REPORT,entry);
++ CP(r.entry.PeerMacAddr,s->peer.mac,6);r.entry.ucLinkQuality=(UCHAR)q;
++ StaInd(s,NDIS_STATUS_DOT11_LINK_QUALITY,&r,FIELD_OFFSET(REPORT,entry)+sizeof(r.entry),NULL);
++}
++/* Only while nothing else is going on: no search, no handshake, no change of keys. A failure of the bus reaches the worker through fault_event(). */
++static void watch_signal(STA *s)
++{
++ ULONGLONG now=KeQueryInterruptTime();
++ if(!s->linked||!s->authorized||s->paused||s->disconnecting||s->scanning||s->scanCmd||s->signalRefused||now<s->signalTime||now<s->owed)return;
++ int rssi=0;s->signalTime=now+STA_SIGNAL_PERIOD;mw_result rc=mw_signal(s->fm,&rssi);
++ if(rc==MW_OK){s->peer.rssi=rssi;s->signalLive=TRUE;tell_signal(s,FALSE);}
++ else if(rc==MW_FIRMWARE)s->signalRefused=TRUE; /* it stays with the value of the search */
++}
+ static void scan_event(void *c,mw_result result){STA *s=c;s->scanPending=TRUE;s->scanResult=result;}
+ static void link_event(void *c,int associated,const mw_u8 mac[6],mw_u32 status,mw_u32 reason){STA *s=c;s->linkPending=associated?1:-1;CP(s->eventPeer,mac,6);s->eventStatus=status;s->eventReason=reason;}
+ static void note_event(void *c,unsigned what,mw_u32 a,mw_u32 b,mw_u32 d){(void)c;StaTrail(what,a,b,d);}
+@@ -127,7 +158,7 @@ static void join(STA *s){if(!s->sought){DOT11_CONNECTION_START_PARAMETERS start=
+   if(mw_scan_mode(s->fm,&s->scanSsid,MW_SCAN_BAND_ALL,0)==MW_OK){s->seeking=TRUE;return;}
+  }
+  if(!candidate){connection_done(s,DOT11_CONNECTION_STATUS_CANDIDATE_LIST_EXHAUSTED);return;}
+- s->peer=*candidate;s->group=group_of(&s->cfg,candidate);s->toldTx=s->toldRx=0;s->associating=TRUE;assoc_begin(s);
++ s->peer=*candidate;StaTrail(TRAIL_HEARD,s->peer.heard,(ULONG)s->peer.weakest,s->peer.ownChannel);s->group=group_of(&s->cfg,candidate);s->toldTx=s->toldRx=0;s->associating=TRUE;assoc_begin(s);
+  /* Select exactly one CCMP pairwise cipher and PSK AKM, independently of the AP's other advertised suites. */
+  UCHAR rsn[]={48,20,1,0,0,15,172,(UCHAR)s->group,1,0,0,15,172,4,1,0,0,15,172,2,0,0};
+  struct mw_join_params j={0};j.ssid=s->cfg.ssid;CP(j.bssid,s->peer.mac,6);j.channel=s->peer.channel;j.security=s->cfg.auth!=DOT11_AUTH_ALGO_RSNA_PSK?MW_OPEN:s->group==DOT11_CIPHER_ALGO_TKIP?MW_WPA2_CCMP_TKIP:MW_WPA2_CCMP;
+@@ -135,7 +166,7 @@ static void join(STA *s){if(!s->sought){DOT11_CONNECTION_START_PARAMETERS start=
+  if(j.security&&!haveRsn){if(s->joinLen>sizeof(s->joinIE)-sizeof(rsn)){StaLinkEnd(s,DOT11_ASSOC_STATUS_FAILURE);return;}CP(s->joinIE+s->joinLen,rsn,sizeof(rsn));s->joinLen+=sizeof(rsn);}j.association_ies=s->joinIE;j.ie_size=s->joinLen;
+  mw_result rc=mw_join(s->fm,&j);if(rc){s->linkPending=0;StaLinkEnd(s,DOT11_ASSOC_STATUS_FAILURE);}
+ }
+-void StaStartOps(STA *s){if(s->scanCmd&&!s->hw){if(!s->retryStart||KeQueryInterruptTime()-s->scanTime>300000000ull)scan_done(s,NDIS_STATUS_ADAPTER_NOT_READY);return;}if(s->scanCmd){s->scanCmd=0;mw_result rc=mw_scan_mode(s->fm,s->scanSsid.length?&s->scanSsid:NULL,s->scanBands,s->scanPassive);if(rc)scan_done(s,StaStatus(rc));}if(s->joinCmd&&!s->scanning){s->joinCmd=0;join(s);}}
++void StaStartOps(STA *s){if(s->scanCmd&&!s->hw){if(!s->retryStart||KeQueryInterruptTime()-s->scanTime>300000000ull)scan_done(s,NDIS_STATUS_ADAPTER_NOT_READY);return;}if(s->scanCmd){s->scanCmd=0;mw_result rc=mw_scan_mode(s->fm,s->scanSsid.length?&s->scanSsid:NULL,s->scanBands,s->scanPassive);if(rc)scan_done(s,StaStatus(rc));}if(s->joinCmd&&!s->scanning){s->joinCmd=0;join(s);}watch_signal(s);}
+ void StaWorkEvents(STA *s){if(s->scanPending&&s->seeking){StaTrail(TRAIL_SOUGHT,(ULONG)s->scanResult,s->observedN,s->bssN);if(s->scanResult==MW_OK)publish_scan(s);s->seeking=s->scanPending=FALSE;s->joinCmd=s->joining;}if(s->scanPending)scan_done(s,StaStatus(s->scanResult));if(s->fault){StaTrail(TRAIL_FAULT,(ULONG)s->fault,(ULONG)s->bus.lastStatus,s->bus.lastCommand);s->fault=0;StaStopOps(s,DOT11_ASSOC_STATUS_SYSTEM_ERROR);InterlockedExchange(&s->hw,0);s->linkPending=0;
+  /* The backend has stopped. Stop both functions, drop the F2 reference, then reload the
+     firmware through the late-F2 retry after 2, 4 and 8 s. A software radio toggle still restarts it. */
+@@ -149,6 +180,7 @@ void StaWorkEvents(STA *s){if(s->scanPending&&s->seeking){StaTrail(TRAIL_SOUGHT,
+  if(mw_phase(s->fm)!=MW_PHASE_ASSOCIATED||s->linkPending<0){StaLinkEnd(s,DOT11_ASSOC_STATUS_UNREACHABLE);return;}
+  s->authorized=(s->cfg.auth==DOT11_AUTH_ALGO_80211_OPEN);if(mw_set_port(s->fm,s->authorized)){StaLinkEnd(s,DOT11_ASSOC_STATUS_FAILURE);return;}
+  unsigned early=s->earlyN;s->linked=TRUE;s->restarts=0;s->linkTime=KeQueryInterruptTime();assoc_done(s,DOT11_ASSOC_STATUS_SUCCESS);s->associating=FALSE;connection_done(s,DOT11_CONNECTION_STATUS_SUCCESS);StaLinkState(s);
++ s->signalLive=s->signalRefused=FALSE;s->signalTime=KeQueryInterruptTime()+STA_SIGNAL_PERIOD;tell_signal(s,TRUE);
+  for(unsigned i=0;i<early;i++)StaReceive(s,s->early[i],s->earlyLen[i]);
+ }
+ static BOOLEAN accept(STA *s,const UCHAR *e){ULONG f=s->filter;if(EQ(e,s->mac,6))return !!(f&NDIS_PACKET_TYPE_DIRECTED);if(!(e[0]&1))return FALSE;
+diff --git a/wifi-ndis/tests/armnt.py b/wifi-ndis/tests/armnt.py
+index 028b98f..c7e3176 100644
+--- a/wifi-ndis/tests/armnt.py
++++ b/wifi-ndis/tests/armnt.py
+@@ -71,7 +71,7 @@ class Card(model.Card):
+     def assoc_info(self):
+         return b'' if self.omit_assoc_fixed else super().assoc_info()
+ 
+-    def report_bss(self, mac, channel, rssi=-57, ssid=model.SSID, spec=None, control=None, scan_id=None, protection=model.RSN):
++    def report_bss(self, mac, channel, rssi=-57, ssid=model.SSID, spec=None, control=None, scan_id=None, protection=model.RSN, own=True):
+         ies = bytes([0, len(ssid)]) + ssid + protection
+         body = bytearray(128)
+         struct.pack_into('<II6sHHB', body, 0, 109, len(body) + len(ies), mac, 100, 0x411 if protection else 0x401, len(ssid))
+@@ -82,6 +82,7 @@ class Card(model.Card):
+         struct.pack_into('<H', body, 72, spec)
+         body[88] = channel if control is None else control
+         struct.pack_into('<h', body, 78, rssi)
++        body[96] = 4 * own                                              # measured on the router's channel, or beside it
+         struct.pack_into('<H', body, 116, len(body))
+         struct.pack_into('<I', body, 120, len(ies))
+         wire = body + ies
+diff --git a/wifi-ndis/tests/ndis_regression.py b/wifi-ndis/tests/ndis_regression.py
+index ba00e6c..61be476 100644
+--- a/wifi-ndis/tests/ndis_regression.py
++++ b/wifi-ndis/tests/ndis_regression.py
+@@ -4,6 +4,7 @@ import sys
+ sys.dont_write_bytecode = True
+ 
+ import argparse
++from itertools import permutations
+ from hashlib import sha256
+ import hmac
+ from importlib.metadata import version
+@@ -586,6 +587,7 @@ class Net:
+             require(len(m.rx) == count and len(m.events) == first + 4 and self.field(result, t, 'uAssocReqSize') == 0, 'failed association leaked success data')
+             return
+         self.event('LINK_STATE', first + 4)
++        self.quality(router['rssi'], first + 5)
+         require(self.field(result, t, 'uStatus') == 0 and connection == 0, 'association status')
+         require(self.field(result, t, 'bPortAuthorized', 'B') == (not protected), 'WPA2 starts with closed port')
+         require([self.field(result, t, field) for field in ('AuthAlgo', 'UnicastCipher', 'MulticastCipher')] ==
+@@ -625,7 +627,17 @@ class Net:
+         require(self.query('GEN_MEDIA_CONNECT_STATUS', 4) == p32(k['NdisMediaStateConnected']), 'media did not connect')
+         card.notify(**reports[1])
+         m.pump()
+-        require(len(m.events) == first + 5, 'the second report of the same success was told to Windows')
++        require(len(m.events) == first + 6, 'the second report of the same success was told to Windows')
++
++    def quality(self, rssi, index=-1):
++        # What Windows was told about the router of the connection, 0 to 100.
++        k, t, entry = self.k, 'DOT11_LINK_QUALITY_PARAMETERS', 'DOT11_LINK_QUALITY_ENTRY'
++        _, told = self.event('DOT11_LINK_QUALITY', index)
++        at = self.field(told, t, 'uLinkQualityListOffset')
++        require(struct.unpack_from('<BBH', told) == (k['NDIS_OBJECT_TYPE_DEFAULT'], 1, k[t]) and self.field(told, t, 'uLinkQualityListSize') == 1 and
++                at == k[t] and len(told) == at + k[entry], 'heading of the link quality')
++        require(told[at + k[entry + '.PeerMacAddr']:][:6] == AP, 'link quality of another router')
++        require(self.field(told[at:], entry, 'ucLinkQuality', 'B') == max(0, min(100, 2 * (rssi + 100))), 'value of the link quality')
+ 
+     def disconnect(self):
+         m, k = self.m, self.k
+@@ -841,6 +853,80 @@ class Net:
+         self.disconnect()
+         self.record('open network: frames in both directions right after the association, no keys; a protected network is not taken for it')
+ 
++    def strength(self):
++        # A search hears the router on its own channel and, weaker, beside it, in any order.
++        m, card = self.m, self.m.card
++        self.router.update(phy=0, frequency=2437, spec=0x1006)
++        self.oid('DOT11_CURRENT_PACKET_FILTER', p32(self.k['DOT11_PACKET_TYPE_DIRECTED_DATA'] | self.k['DOT11_PACKET_TYPE_BROADCAST_DATA']))
++        self.configure()
++
++        def seen(*heard):
++            rid = self.request_scan(())
++            for rssi, own, *channel in heard:
++                card.report_bss(AP, *channel or [6], rssi, own=own)
++            entry = self.finish_scan(rid)[AP]
++            return entry['rssi'], entry['frequency_mhz']
++        for order in permutations([(-30, True), (-66, False), (-61, False)]):
++            require(seen(*order) == (-30, 2437), 'signal of a router that was also heard beside its channel')
++        for order in permutations([(-70, True), (-60, False), (-58, False, 7)]):
++            require(seen(*order) == (-70, 2437), 'a value from beside the channel counted more than that of the channel')
++        for order in permutations([(-35, True), (-31, True), (-40, True)]):
++            require(seen(*order) == (-31, 2437), 'not the strongest value of the channel')
++        for order in permutations([(-66, False), (-61, False), (-64, False)]):
++            require(seen(*order) == (-61, 2437), 'not the strongest value from beside the channel')
++        require(seen((-65, True), (-80, False)) == (-65, 2437), 'a value of the search before')
++
++        def later(ms):
++            asked, told = card.commands.count((127, 0)), len(m.events)
++            card.ms += ms
++            m.pump()
++            return card.commands.count((127, 0)) - asked, len(m.events) - told
++        self.router['rssi'] = -65
++        card.signal = -90
++        self.connect()
++        require(later(6000) == (0, 0), 'asked for the signal during the handshake')
++        self.key()
++        self.key(pairwise=False)
++        self.port(True)
++        later(6000)                                                     # due since the connection
++        self.quality(-90)
++        card.signal = -92
++        require(later(4900) == (0, 0) and later(200) == (1, 0), 'asked too often, or told a small change')
++        require(self.bss_cache()[AP]['rssi'] == -92, 'the list has the value of the search')
++        incoming = MODEL_MAC + REMOTE + b'\x08\x06' + bytes(46)
++        self.router['rssi'] = -92
++        self.receive(incoming, True)
++        card.signal = -45                                               # the tablet is carried to the router
++        require(later(5100) == (1, 1), 'a large change was not told')
++        self.quality(-45)
++        require(later(5100) == (1, 0), 'the same value was told again')
++        card.signal = 0                                                 # the firmware has no value
++        require(later(5100) == (1, 0) and self.bss_cache()[AP]['rssi'] == -45, 'took "no value" for a value')
++        card.signal = -75
++        rid = self.request_scan(())
++        require(later(5100) == (0, 0), 'asked for the signal during a search')
++        card.report_bss(AP, 6, -44)
++        asked = card.commands.count((127, 0))
++        self.finish_scan(rid)
++        m.pump()
++        require(card.commands.count((127, 0)) == asked + 1, 'did not ask after the search')
++        self.quality(-75)
++        require(later(4980) == (0, 0), 'asked too early')
++        card.ethernet(MODEL_MAC + AP + b'\x88\x8e' + key_pdu(0x1382, bytes(range(32))))      # the router changes the key for everybody
++        m.pump()
++        require(later(40) == (0, 0), 'asked for the signal while the router waits for an answer')
++        require(later(5000)[0] == 1, 'did not ask after the change of keys')
++        card.refused_cmd = 127
++        card.signal = -40
++        require(later(5100) == (1, 0) and later(5100) == (0, 0) and later(60000) == (0, 0), 'asked again after a refusal')
++        self.router['rssi'] = -75
++        self.receive(incoming, True)
++        self.send(REMOTE + MODEL_MAC + incoming[12:])
++        self.disconnect()
++        card.refused_cmd = None
++        require(later(6000) == (0, 0), 'asked for the signal without a connection')
++        self.record('signal: value from the channel of the router in any order; told after the association and after clear changes; not asked for during a handshake or a search')
++
+     def written_record(self):
+         # The registry keeps numbers only: no name, no address, no key, not even a part of one.
+         m, card = self.m, self.m.card
+@@ -885,6 +971,10 @@ def main():
+         boots.append(mixed)
+         for scenario in (mixed.mixed_router, mixed.open_router, mixed.written_record):
+             scenario()
++        strong = Net(Miniport(abi, options.release_zip, options.link_dir).initialize())
++        boots.append(strong)
++        scenario = strong.strength
++        scenario()
+         # A fresh firmware instance exposes its version only through the genuine CMD1 response.
+         legacy = Net(Miniport(abi, options.release_zip, options.link_dir).initialize())
+         boots.append(legacy)
+diff --git a/wifi-ndis/tests/wdk_abi.py b/wifi-ndis/tests/wdk_abi.py
+index a176732..3666842 100644
+--- a/wifi-ndis/tests/wdk_abi.py
++++ b/wifi-ndis/tests/wdk_abi.py
+@@ -46,6 +46,8 @@ FIELDS = {
+     'DOT11_KEY_ALGO_CCMP': 'ucIV48Counter ulCCMPKeyLength ucCCMPKey',
+     'DOT11_KEY_ALGO_TKIP_MIC': 'ucIV48Counter ulTKIPKeyLength ulMICKeyLength ucTKIPMICKeys',
+     'DOT11_TKIPMIC_FAILURE_PARAMETERS': 'bDefaultKeyFailure uKeyIndex PeerMac',
++    'DOT11_LINK_QUALITY_PARAMETERS': 'uLinkQualityListSize uLinkQualityListOffset',
++    'DOT11_LINK_QUALITY_ENTRY': 'PeerMacAddr ucLinkQuality',
+     'DOT11_EXTSTA_RECV_CONTEXT': 'uPhyId uChCenterFrequency usNumberOfMPDUsReceived lRSSI',
+ }
+ CONSTANTS = '''
+@@ -72,7 +74,7 @@ DOT11_PACKET_TYPE_DIRECTED_DATA DOT11_PACKET_TYPE_BROADCAST_DATA DOT11_PACKET_TY
+ DOT11_DIR_BOTH DOT11_CIPHER_ALGO_CCMP DOT11_CIPHER_ALGO_TKIP DOT11_CIPHER_ALGO_NONE DOT11_AUTH_ALGO_RSNA_PSK DOT11_AUTH_ALGO_80211_OPEN
+ dot11_BSS_type_infrastructure dot11_scan_type_active dot11_scan_type_passive dot11_scan_type_auto dot11_scan_type_forced
+ dot11_phy_type_any dot11_phy_type_erp dot11_phy_type_ofdm dot11_assoc_state_auth_assoc
+-NDIS_STATUS_DOT11_TKIPMIC_FAILURE OID_802_3_MULTICAST_LIST OID_GEN_CURRENT_PACKET_FILTER
++NDIS_STATUS_DOT11_TKIPMIC_FAILURE NDIS_STATUS_DOT11_LINK_QUALITY OID_802_3_MULTICAST_LIST OID_GEN_CURRENT_PACKET_FILTER
+ DOT11_ASSOC_STATUS_SUCCESS DOT11_CONNECTION_STATUS_SUCCESS DOT11_CONNECTION_STATUS_FAILURE
+ DOT11_CONNECTION_STATUS_CANDIDATE_LIST_EXHAUSTED DOT11_ASSOC_STATUS_DISASSOCIATED_BY_OS
+ '''.split()

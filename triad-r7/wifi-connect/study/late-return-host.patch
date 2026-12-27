@@ -1,0 +1,38 @@
+--- a/wifi-board/mochawifi.c
++++ b/wifi-board/mochawifi.c
+@@ -490,7 +490,7 @@
+     return r->RequiredEvents ? STATUS_PENDING : r->Status;
+ }
+ 
+-NTSTATUS MochaIssueRequest(PVOID storage, PSDPORT_REQUEST r)
++static NTSTATUS IssueNow(PVOID storage, PSDPORT_REQUEST r)
+ {
+     MOCHA_SLOT *s = storage;
+     NTSTATUS status;
+@@ -526,6 +526,26 @@
+     return STATUS_PENDING;
+ }
+ 
++/* For the test only: this processor is busy for 2 ms as soon as sdport lets go of its lock, twice 1 ms with room for the
++ * completion in between. That is where sdport looks at its request object once more, after the request may long be finished. */
++static KDPC LateDpc;
++static volatile LONG LateReady, LateLeft;
++static KDEFERRED_ROUTINE LateRoutine;
++static VOID LateRoutine(PKDPC dpc, PVOID context, PVOID a, PVOID b)
++{
++    int i;
++    UNREFERENCED_PARAMETER(context); UNREFERENCED_PARAMETER(a); UNREFERENCED_PARAMETER(b);
++    for (i = 0; i < 20; i++) KeStallExecutionProcessor(50);
++    if (InterlockedDecrement(&LateLeft) > 0) KeInsertQueueDpc(dpc, NULL, NULL);
++}
++NTSTATUS MochaIssueRequest(PVOID storage, PSDPORT_REQUEST r)
++{
++    NTSTATUS status = IssueNow(storage, r);
++    if (!InterlockedCompareExchange(&LateReady, 1, 0)) KeInitializeDpc(&LateDpc, LateRoutine, NULL);
++    if (r->Type != SdRequestTypeStartTransfer && InterlockedCompareExchange(&LateLeft, 2, 0) == 0) KeInsertQueueDpc(&LateDpc, NULL, NULL);
++    return status;
++}
++
+ VOID MochaRequestDpc(PVOID storage, PSDPORT_REQUEST r, ULONG events, ULONG errors)
+ {
+     MOCHA_SLOT *s = storage;

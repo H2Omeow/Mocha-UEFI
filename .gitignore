@@ -1,0 +1,7 @@
+.deps/
+build/
+刷机包/
+desktop/.build/
+__pycache__/
+*.exe
+*.obj

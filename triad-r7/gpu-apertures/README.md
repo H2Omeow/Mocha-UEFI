@@ -1,0 +1,30 @@
+# GK20A: acquire and release the assigned apertures
+
+This is the first step after [validating the Windows start resources](<../gpu-start-resources/README.md>): take ownership of the two exact, assigned GK20A mappings, expose them only when both are valid, and release them. This is a linkable source component, not a driver entry, installable display package, or claim that an adapter started. No instruction reads or writes either aperture.
+
+## Why these two mappings
+
+The pinned [board kernel](<../../gpu-r6/board/references/kernel/drivers/gpu/nvgpu/gk20a/gk20a.c#L650>) acquires BAR0 (registers) then BAR1; its [resource helper](<../../gpu-r6/board/references/kernel/drivers/gpu/nvgpu/gk20a/gk20a.c#L221>) takes the platform memory resource, not a guessed address. The [platform resource list](<../../gpu-r6/board/references/kernel/drivers/gpu/nvgpu/gk20a/platform_gk20a_tegra.c#L487>) and [board address definitions](<../../gpu-r6/board/references/kernel/arch/arm/mach-tegra/iomap.h#L87>) identify the two 16 MiB windows, not PCI BARs. The third window is explicitly ASIM-only. The [verifier](<verify.py>) checks these sources and the Tegra124 DT against Git blobs in board commit 8e2ed51f321777d3e1f21d9d72effaa9420ddd4e, then checks both published R7 ACPI tables via the resource verifier.
+
+## Owner contract
+
+Use [the API](<apertures.h>) only in the real, serialized miniport at PASSIVE_LEVEL. The caller supplies live, aligned kernel objects, a separate zero-initialized owner per adapter, its AddDevice PDO, and the matching live dxgkrnl interface. Do not copy, forge or zero a live owner. The caller owns the current assignment, power/reset/clock coordination, exclusion from interrupts/workers, lifetime of every borrowed view, and validity of dxgkrnl callbacks until release. The helper neither establishes nor detects power. The phase field is not a lock.
+
+1. MochaGpuAcquireApertures calls the actual [exact-PDO collector](<../gpu-start-resources/start_resources.c>); the byte-counted copy decoder is **not** an admission path. It requests only the two returned translated ranges, in board initialization order, via [DxgkCbMapMemory](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dispmprt/nc-dispmprt-dxgkcb_map_memory). The WDK call uses the same device handle, memory space, kernel mode, MmNonCached, and the assigned length. There is no physical-address input, arbitrary offset, user mapping, third region, alternate cache policy or mapping fallback.
+2. MochaGpuGetApertureViews returns both borrowed bases and lengths only in Ready. Output is cleared on failure for a valid, nonoverlapping destination. The two page-aligned virtual ranges must fit ARM32 and not overlap. A mapping is not permission to touch registers, a DMA address, a firmware buffer or silicon identification.
+3. Quiesce all users and invalidate borrowed copies **before** stop, rebalance, power transitions that invalidate them, remove, or rollback. MochaGpuReleaseApertures calls [DxgkCbUnmapMemory](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dispmprt/nc-dispmprt-dxgkcb_unmap_memory) using the original handle and exact base(s), BAR1 before BAR0. It is idempotent once empty. Map failure unwinds preceding successes and ignores undefined output from failed callbacks. If unmap fails, cleanup status takes precedence, views become unavailable, and the still-owned tokens remain for an explicit later release attempt while that handle is live. Do not reuse the owner or free its storage on a failed release.
+4. A success with a null, unaligned, wrapping or overlapping address is rejected; distinct non-null tokens are unwound. If the OS claims **the very same token** for two different physical windows, automatic unmap multiplicity cannot be determined: the owner is quarantined, no views are exposed, and neither mapping nor cleanup advances. This deliberately exceptional state needs integration-level diagnosis; do not force a retry by resetting the owner. These checks defend against bad replies; authenticated kernel memory and the OS callback contract remain prerequisites.
+
+## Reproduce offline
+
+From this directory:
+
+~~~sh
+/usr/bin/python3 -B verify.py --json
+~~~
+
+The script uses the shared WDK 10.0.17763.0/RS2 ARM32 build, checks the board sources, builds the resource and aperture objects twice, and audits the combined no-entry PE. The aperture object has only one undefined symbol, MochaGpuCollectStartResources. The pair's only kernel import is IoGetDeviceProperty, present in the pinned ARM32 15035 kernel. Nothing is loaded into Windows or left in an output directory.
+
+The [Thumb regression](<aperture_replay.py>) executes the compiled objects with synthetic DDI replies: **1,344 entry calls**, of which **1,215** returned expected non-success. It checks the ARM calling convention down to both boolean flags and cache type, exact returned tokens, callback ordering, guard bytes, 24 assignment permutations, 1,020 wrong descriptor types, partial rollback, failed unmap/retry and malformed callback results. There were 116 map and 117 unmap callback invocations (includes failed cleanup attempts/retries). No returned virtual token was backed by memory in the test. Reproducible aperture object: 1,629 bytes, SHA-256 6ecaf1e533f406da48bfd2345b67d1f799a1c716874a6f72d807209d5947f551.
+
+**Still missing:** a real owning adapter/devnode and validated Windows assignment/power lifetime; an exact silicon ID check with complete source definitions; verified clocks, reset and power; IRQ roles/service, DMA isolation, GPU firmware and engines, and WDDM render/display integration. Although the [board chip-detection code](<../../gpu-r6/board/references/kernel/drivers/gpu/nvgpu/gk20a/gk20a.c#L784>) names MC_BOOT_0 field helpers, the generated GK20A register/field header and HAL identity match definitions are not in the pinned offline source cache used here. No register offsets, bits or chip match were guessed. No OS, VM, hardware, real mapping, scanout, rendering, package, signing or Code 28 result.

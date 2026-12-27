@@ -1,0 +1,29 @@
+# GK20A: WDDM adapter ownership before StartDevice
+
+**Source component, not a driver package.** The [physical 15035 observation](<../2026-12-03-passive-audio-trace.json#L22-L36>) records one exact ACPI\MOCH0016 node, not started, no driver loaded, Code 28, no service, class, driver key, selected ID, INF or allocation. This lab did not change that result. The [scoped vendor package audit](<../../gpu-r6/board/README.md#L25-L33>) found no compatible GK20A ARMNT Windows package in the material examined. Its Surface RT driver is for Tegra 3, and Jetson TK1 Linux sources are not a Windows driver. This is not a claim about every OEM archive.
+
+## The missing handoff
+
+A selected Windows display miniport must register the appropriate callback table from its DriverEntry (see [DxgkInitialize](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dispmprt/nf-dispmprt-dxgkinitialize)). The [registration link probes](<../../gpu-r6/wddm-link/README.md#L15-L17>) proved that public ARM support-library symbols link; they contained only a rejecting AddDevice and were not usable miniports. The [R7 resource collector](<../gpu-start-resources/README.md#L3-L12>) already compares the PDO returned by dxgkrnl to *that adapter's* AddDevice PDO. It previously took the latter as a parameter without an adapter implementation to own it.
+
+The [WDK-typed callbacks](<adapter.h>) and [implementation](<adapter.c#L15-L50>) close this specific gap:
+
+- [DxgkDdiAddDevice](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dispmprt/nc-dispmprt-dxgkddi_add_device): clear the output, verify the incoming PDO's ACPI enumerator and exact hardware ID, allocate a private nonpaged NX context and retain one explicit reference to its PDO. The context becomes visible only after all checks and allocation succeed. No resource list, register read or fabricated success on an unknown PDO.
+- `MochaGpuCollectAdapterAssignment` supplies the live AddDevice context and its referenced PDO to the resource collector. One call using the interface’s opaque device handle must return both matching pointers before the first property read. The collector then checks identity and copies the translated assignment by value. The target implementation and ABI are identified in the [15035 callback audit](<../gpu-start-handoff/README.md>).
+- [DxgkDdiRemoveDevice](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/dispmprt/nc-dispmprt-dxgkddi_remove_device): release the retained PDO and free the allocation. This pair expects an in-lifetime context supplied by dxgkrnl at PASSIVE_LEVEL, exactly one Remove and no concurrent use after teardown begins. It is not a stale-handle validator, and does not implement stop, restart, power, IRQ, DMA, rendering or scanout.
+
+The [lab patch](<shared-identity.patch>) exposes the [existing exact HardwareID check](<../gpu-start-resources/start_resources.c#L127-L158>) in a temporary, hash-pinned copy. Its body and all resource acceptance criteria are unchanged. No release source or image is patched.
+
+## Verification
+
+From the workspace root, with the project's held ARM WDK 10.0.17763.0, LLVM 18, QEMU, multiarch GDB, system Python 3 with pefile, GNU patch and the [pinned 15035 kernel](<../gpu-start-resources/check.py#L120-L129>) available:
+
+```sh
+/usr/bin/python3 -B mocha-uefi/triad-r7/qemu-gpu-lab/check.py
+```
+
+1. The [verifier](<check.py>) builds the production adapter and collector as ARMNT Thumb-2 objects, with RS2 NTDDI 0x0A000003, WDDM header version 0x300e and 50 verified kit inputs. They are linked to the real ARM WDK import library in a **no-entry test DLL**, not a SYS. Two independent builds of both objects and that DLL match byte for byte. The two callbacks and the bridge are pageable Thumb code. All five imports are present by name as non-forwarded exports of the held 15035 ARM32 kernel: ExAllocatePoolWithTag, ExFreePoolWithTag, IoGetDeviceProperty, ObfReferenceObject and ObfDereferenceObject. This is a link/export check, not loader or cross-version DDI validation.
+2. Without recompiling those production objects, a separate link resolves their imports to five [WDK-signature-checked test doubles](<fixture.c>). A fresh diskless Cortex-A15 system QEMU (virt/TCG, one CPU, 64 MiB, no network) executes that test image in guest RAM. A private local debugger reads the result at the [guest completion symbol](<boot.S>); no Windows binary is modified or executed, and no semihosting or peripheral access is used by the fixture. The fixture's two PDO tokens and translated descriptors are synthetic, not real object pointers or a captured Windows assignment.
+3. [Original QEMU run](<report.json#L20-L38>): **28 calls, 110 assertions, two allocations/two frees, two references/two dereferences.** Cases include alternate-case exact member, wrong bus, donor/near IDs, malformed and short property writes, property and pool failures, two simultaneously live contexts, cross-adapter mismatches in both directions, revalidation after Add, cleared outputs on failure and reverse removal. The first adapter still works after removing the second. The original QEMU record identifies the earlier PDO-only build. The updated adapter passed the same 28 calls and 110 checks in the host Thumb interpreter. The [current startup receipt](<../gpu-start-handoff/receipt.json>) identifies its object bytes, and the [context replay](<../gpu-start-handoff/context-comparison.json>) covers the context comparison.
+
+**Remaining boundary:** A real match still needs a legitimate compatible display package and Windows invoking its DriverEntry and Add/Start paths. Real translated resources, silicon identity, board power/clock/reset, IRQ, DMA isolation, firmware/engines, and a working rendering stack remain unproved. Do not install these callbacks as a stub, force an INF, claim success from Add alone or package the fixture. No Windows VM, physical device, TF/flash or field image was used or changed.

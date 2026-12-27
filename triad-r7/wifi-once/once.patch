@@ -1,0 +1,61 @@
+--- a/wifi-board/mochawifi.c
++++ b/wifi-board/mochawifi.c
+@@ -219,10 +219,41 @@
+     return STATUS_IO_TIMEOUT;
+ }
+ 
++/* sdport.sys of 15035 starts a timer for every request before it calls the driver (0x314c): 1 s for a command, 10 s
++ * for data. It keeps the timer and the timer's DPC behind the public part of the request. When the timer runs out, the
++ * port finishes the request itself, and it does not look whether somebody else is doing that already: an end that is
++ * still waiting for its DPC, or an error that is still waiting for a worker thread, comes on top (0x2d0c, 0x2dac). The
++ * IRP is completed twice then, and the second time it is no longer ours: bug check 0xA in KeInsertQueueApc, or 0x44.
++ * So whoever finishes a request stops its timer first. Only one of the two can win that.
++ *
++ * TRUE: the timer is stopped, or there is none, and the driver must finish the request. FALSE: the timer was first, and
++ * the port will. */
++#define PORT_SLOT 0x94
++#define PORT_SLOT_POLLED 0xae0
++#define PORT_TIMER 0xa8
++#define PORT_TIMER_DPC 0xd8
++#define DPC_OBJECT 0x13
++#define TIMER_OBJECT 8
++
++static BOOLEAN MochaClaim(PSDPORT_REQUEST r)
++{
++    PKTIMER timer = (PKTIMER)((PUCHAR)r + PORT_TIMER);
++    PKDPC dpc = (PKDPC)((PUCHAR)r + PORT_TIMER_DPC);
++    PUCHAR slot;
++    if (r->Status == STATUS_IO_TIMEOUT) return FALSE;
++    /* Another sdport.sys may keep them elsewhere. */
++    if (timer->Header.Type != TIMER_OBJECT || dpc->Type != DPC_OBJECT || dpc->DeferredContext != r) return TRUE;
++    slot = *(PUCHAR *)((PUCHAR)r + PORT_SLOT);
++    if (slot && slot[PORT_SLOT_POLLED]) return TRUE; /* there the port waits in a loop (0x363c) and starts no timer */
++    return KeCancelTimer(timer);
++}
++
+ /* The caller holds RequestLock and owns r. Publish the phase result before letting
+  * the port re-enter on another processor. 15035 queues one completion DPC per slot. */
+ static VOID MochaCompleteLocked(MOCHA_SLOT *s, PSDPORT_REQUEST r, NTSTATUS status, KIRQL oldIrql)
+ {
++    BOOLEAN mine = MochaClaim(r);
++    if (!mine) status = STATUS_IO_TIMEOUT; /* what the timer writes into the request as well */
+     if (s->TransferRequest == r && (!s->Remaining ||
+         (!NT_SUCCESS(status) && status != STATUS_MORE_PROCESSING_REQUIRED))) {
+         s->TransferRequest = NULL;
+@@ -233,7 +264,7 @@
+     r->Status = status;
+     s->Host.OutstandingRequests[0] = NULL;
+     KeReleaseSpinLock(&s->RequestLock, oldIrql);
+-    SdPortCompleteRequest(r, status);
++    if (mine) SdPortCompleteRequest(r, status);
+ }
+ 
+ static NTSTATUS MochaReset(MOCHA_SLOT *s, SDPORT_RESET_TYPE type)
+@@ -496,6 +527,7 @@
+     NTSTATUS status;
+     KIRQL oldIrql;
+     if (!ReadAcquire(&s->Ready)) {
++        if (!MochaClaim(r)) return STATUS_PENDING;
+         r->RequiredEvents = 0;
+         r->Status = STATUS_DEVICE_NOT_READY;
+         SdPortCompleteRequest(r, r->Status);

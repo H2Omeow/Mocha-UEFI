@@ -1,0 +1,78 @@
+--- a/windows-desktop/sdmmc3-driver/mochasd3.c
++++ b/windows-desktop/sdmmc3-driver/mochasd3.c
+@@ -6,7 +6,7 @@
+ #define MOCHA_SD3_BASE 0x700b0400UL
+ #define MOCHA_SD3_LENGTH 0x200
+ #define MOCHA_MAX_KHZ 25000UL
+-#define MOCHA_MAX_BLOCKS 128U
++#define MOCHA_MAX_BLOCKS 2048U
+ #define MOCHA_PIO_EVENTS (SDHC_IS_BUFFER_READ_READY | SDHC_IS_BUFFER_WRITE_READY)
+ #define MOCHA_IRQS (SDHC_IS_CMD_COMPLETE | SDHC_IS_TRANSFER_COMPLETE | MOCHA_PIO_EVENTS | SDHC_IS_CARD_DETECT | SDHC_IS_ERROR_INTERRUPT)
+ #define MOCHA_ERROR_BITS 0x23ffU
+@@ -213,6 +213,8 @@
+     SDHC_EXTENSION *h = &s->Host;
+     ULONG target, divisor = 1, code, poll;
+     USHORT clk;
++    /* SDPORT requests the CSD 50 MHz ceiling even after selecting Normal speed. */
++    if (khz == 50000UL) khz = MOCHA_MAX_KHZ;
+     if (khz > MOCHA_MAX_KHZ) return STATUS_NOT_SUPPORTED;
+     if (khz && !s->ParentHz) return STATUS_DEVICE_CONFIGURATION_ERROR;
+     if (khz) {
+--- a/windows-desktop/sdmmc3-driver/test_driver.py
++++ b/windows-desktop/sdmmc3-driver/test_driver.py
+@@ -141,7 +141,11 @@
+             result = PENDING if self.pending_acpi else 0
+         elif name == 'KeWaitForSingleObject':
+             check(self.irql == 0 and a == self.event,'invalid IRQL or wait object')
+-        elif name not in ('KeInitializeEvent','ObfDereferenceObject','SdPortWait'):
++        elif name == 'PsIsSystemThread':
++            result = 1
++        elif name == 'IoSetDevicePropertyData':
++            check(self.irql == 0 and a == PORT_OBJECT+0x90,'initialization report on a wrong device or IRQL')
++        elif name not in ('KeInitializeEvent','ObfDereferenceObject','SdPortWait','KeGetCurrentThread'):
+             raise AssertionError('unexpected import '+name)
+         uc.reg_write(UC_ARM_REG_R0,result)
+         if self.remove_on_argument and name=='SdPortWriteRegisterUlong' and b==8:
+@@ -238,7 +242,7 @@
+     check(h.init()==OK and h.queries==['MCKH','MCDS'],'board probe failed')
+     h.call('SdhcGetSlotCapabilities',SLOT,SCRATCH)
+     caps=bytes(h.uc.mem_read(SCRATCH,40))
+-    check(caps[0:2] == bytes([2,1]) and struct.unpack_from('<HH',caps,2)==(512,128) and int.from_bytes(caps[24:28],'little')==65536,'PIO limits')
++    check(caps[0:2] == bytes([2,1]) and struct.unpack_from('<HH',caps,2)==(512,2048) and int.from_bytes(caps[24:28],'little')==1048576,'PIO limits')
+     check(int.from_bytes(caps[28:32],'little')==(1<<16|1<<21|1<<25) and int.from_bytes(caps[36:40],'little')==3,'unexpected bus capability')
+     done('16 callbacks, ARM32 layout, exclusive controller identity and PIO capabilities')
+ 
+@@ -257,7 +261,7 @@
+     check(h.bus(6,4)==OK and h.reg(0x28,1)&2 and h.bus(6,8)==UNSUPPORTED,'4-bit width')
+     check(h.bus(6,1)==OK and not h.reg(0x28,1)&2,'1-bit width')
+     check(h.bus(7,1)==OK and h.bus(7,2)==UNSUPPORTED and h.bus(8,2)==UNSUPPORTED,'speed/voltage policy')
+-    for khz,div in [(400,120),(25000,2)]:
++    for khz,div in [(400,120),(25000,2),(50000,2)]:
+         check(h.bus(3,khz)==OK,'clock'); clk=h.reg(0x2c,2)
+         check(((clk>>8)|((clk&0xc0)<<2))*2==div and clk&7==7,'incorrect SDHCI divisor')
+     check(h.bus(3,25001)==UNSUPPORTED,'clock over 25 MHz')
+@@ -308,7 +312,7 @@
+     h.reg(0x10,4,0); h.request(24,2); check(h.issue()==PENDING,'timeout issue'); h.dpc(0x8000,1); h.finish_one(TIMEOUT)
+     h.request(17,1); check(h.issue()==PENDING,'crc issue'); h.dpc(0x8000,2); h.finish_one(CRC)
+     h.request(17,1,method=2); h.issue_error(UNSUPPORTED)
+-    h.request(17,1,blocks=129); h.issue_error(INVALID)
++    h.request(17,1,blocks=2049); h.issue_error(INVALID)
+     h.reg(0x24,4,1); h.request(0,response=1); h.issue_error(BUSY)
+     check(not h.writes,'inhibited command triggered'); h.reg(0x24,4,0)
+     done('real card WP/lock/illegal-command/AKE errors, controller timeout/CRC, range and inhibit errors')
+--- a/windows-desktop/sdmmc3-driver/test_pio_path_15035.py
++++ b/windows-desktop/sdmmc3-driver/test_pio_path_15035.py
+@@ -140,10 +140,10 @@
+         head, entry = PORT_SLOT+0xb58, REQUEST+0x58
+         h.uc.mem_write(head, struct.pack('<II', entry, entry))
+         h.uc.mem_write(entry, struct.pack('<II', head, head))
+-        check(h.get(TABLE+8) == ((h.base+h.manifest['symbols']['SdhcGetSlotCapabilities']) | 1),
++        check(h.get(TABLE+8) == ((h.base+h.manifest['symbols']['MochaGetSlotCapabilities']) | 1),
+               'missing registered capabilities callback')
+-        h.call('SdhcGetSlotCapabilities', SLOT, PORT_SLOT+0xab0)
+-        check(h.get(PORT_SLOT+0xac8) == 65536 and h.get(PORT_SLOT+0xad4) == 3 and
++        h.call('MochaGetSlotCapabilities', SLOT, PORT_SLOT+0xab0)
++        check(h.get(PORT_SLOT+0xac8) == 1048576 and h.get(PORT_SLOT+0xad4) == 3 and
+               h.get(PORT_SLOT+0xacc) & (1 << 21), 'wrong board PIO or Auto CMD12 capability')
+         board_pe = pefile.PE(str(OUT/'mochasd3.sys'))
+         complete = next(i for d in board_pe.DIRECTORY_ENTRY_IMPORT for i in d.imports if i.name == b'SdPortCompleteRequest')
