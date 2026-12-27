@@ -403,9 +403,14 @@ def compare(folder, p, volume, progress):
     return files
 
 
+# Flags that say how NTFS keeps a file, not what it is: sparse, compressed, has extended attributes, has an index. wimlib reads them and does not
+# write them, so a volume that Windows has used comes back without them.
+NOT_WRITTEN = 0x200 | 0x800 | 0x40000 | 0x10000000
+
+
 def listing(folder, wim, index):
     """(number of entries, SHA-256 over what `dir --detailed` says of every one of them: name, attributes, access rights, times, links and the
-    hash of the content; not where a WIM keeps it, and not "compressed": wimlib does not write that to NTFS)"""
+    hash of the content; not where a WIM keeps it, and not NOT_WRITTEN)"""
     program, env = wim_tool(folder)
     q = subprocess.Popen([program, 'dir', str(wim), str(index), '--detailed'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
     h, n, entry = hashlib.sha256(), 0, []
@@ -419,10 +424,10 @@ def listing(folder, wim, index):
         if re.match(r'-{20,}$', line):
             end()
             entry = []
-        elif 'FILE_ATTRIBUTE_COMPRESSED' in line:
+        elif re.match(r'\s+FILE_ATTRIBUTE_(COMPRESSED|SPARSE_FILE|SPARSE) is set', line):
             continue
         elif line.startswith('Attributes'):
-            entry.append(re.sub(r'0x([0-9a-f]+)', lambda m: f'0x{int(m[1], 16) & ~0x800:08x}', line))
+            entry.append(re.sub(r'0x([0-9a-f]+)', lambda m: f'0x{int(m[1], 16) & ~NOT_WRITTEN:08x}', line))
         elif not re.match(r'\s*(Last Access Time|Link Group ID|Uncompressed size|Compressed size|Offset in WIM|Part Number|Reference Count|Flags)\s*=', line):
             entry.append(line)
     end()
