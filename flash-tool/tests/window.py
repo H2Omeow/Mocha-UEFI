@@ -3,7 +3,7 @@
 
   xvfb-run -a -s '-screen 0 1000x900x24' python3 -B flash-tool/tests/window.py PACKAGE CARD-FILE PICTURES [dark]
 
-PACKAGE has a 系统 and 程序/tools; the card is a plain file."""
+PACKAGE has a 系统 and 程序/tools; the card is a plain file. If PACKAGE is one of mini.py --make, the system package is made first, in the window too."""
 import importlib.util
 import os
 from pathlib import Path
@@ -50,12 +50,45 @@ def walk(w):
         c = c.get_next_sibling()
 
 
+def making(w):
+    press = lambda text: next(x for x in walk(w.pages.get_visible_page()) if isinstance(x, Gtk.Button) and x.get_label() == text).emit('clicked')
+    choose = lambda button, name: (setattr(w, 'pick', lambda title, then: then(str(package / '原版' / name))), press(ui.WORDS['make'][button]['button']))
+    says = lambda text: any(text in (x.get_label() or '') for x in walk(w) if isinstance(x, Gtk.Label))
+    picture(w, '0-制作')
+    expect(not w.go_make.get_sensitive(), 'nothing is made without an image')
+    choose('image', 'x64.wim')
+    yield .4
+    picture(w, '0-制作-选错了')
+    expect(not w.go_make.get_sensitive() and says('64 位电脑版'), 'an image for another processor is refused at once, with the reason')
+    choose('image', 'install.wim')
+    expect(w.go_make.get_sensitive() and says('可以用：'), 'the right one is taken')
+    choose('wifi', '别的.zip')
+    expect(not w.go_make.get_sensitive() and says('没有找到无线固件'), 'a wrong file for the WLAN chip is refused')
+    choose('wifi', '小米.zip')
+    expect(w.go_make.get_sensitive(), 'the right one is taken')
+    w.no_uac.set_active('no-uac' in sys.argv)
+    yield .4
+    picture(w, '0-制作-选好了')
+    w.go_make.emit('clicked')
+    begun = time.time()
+    while w.pages.get_visible_page().get_tag() != 'made' and time.time() - begun < 300:
+        yield .1
+    yield 1
+    picture(w, '0-制作-结果')
+    expect(w.package.get('wlan') is True and w.package['uac_off'] == ('no-uac' in sys.argv), 'the package is made as it was chosen')
+    press('继续')
+    yield 1
+    expect(says('平板要从电脑启动') and not says('平板要先装好启动菜单'), 'the notices are those for a package that was made here')
+
+
 def story(app):
     """yields seconds to wait"""
     if 'dark' in sys.argv:
         Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
     w = app.window
     yield .8
+    if not (package / '系统').exists():
+        yield from making(w)
     picture(w, '1-注意事项')
     expect(not w.go_on.get_sensitive(), 'nothing goes on before the three points are ticked')
     scroll = next(x for x in walk(w) if isinstance(x, Gtk.ScrolledWindow))

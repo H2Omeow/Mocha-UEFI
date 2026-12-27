@@ -23,7 +23,7 @@ class Piece:
         self.daemon = subprocess.Popen(['qemu-storage-daemon', '--blockdev', f'driver=file,node-name=f,filename={esc},locking=off,discard=unmap',
                                         '--blockdev', f'driver=raw,node-name=r,file=f,offset={at},size={size}',
                                         '--export', f'type=fuse,id=e,node-name=r,mountpoint={str(self.file).replace(",", ",,")},writable={"off" if readonly else "on"},allow-other=off'])
-        for _ in range(100):
+        for _ in range(1200):                                           # a busy computer needs a while
             if self.file.stat().st_size == size:
                 return
             if self.daemon.poll() is not None:

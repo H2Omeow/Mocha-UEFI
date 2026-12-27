@@ -1,5 +1,6 @@
 // Tests of the Windows version. This program can write to virtual disks only (Flash.Look with TEST), and it is not part of a release.
-//   test.exe pictures FOLDER              every page of the window as a PNG, light and dark
+//   test.exe pictures FOLDER [TOOL]       every page of the window as a PNG, light and dark; TOOL: a folder of tests/mini.py --make
+//   test.exe make TOOL                    makes system packages in TOOL out of made-up images, and refuses those that do not fit
 //   test.exe card PACKAGE DISK            everything about writing, on the virtual disk with this number (tests/windows.ps1 makes it)
 using System;
 using System.Collections.Generic;
@@ -28,7 +29,8 @@ namespace Mocha
         {
             Console.OutputEncoding = new UTF8Encoding(false);
             Flash.Log = delegate(string s) { Console.WriteLine("      " + s); };
-            if (a.Length == 2 && a[0] == "pictures") Pictures(a[1]);
+            if (a.Length >= 2 && a[0] == "pictures") { Pictures(a[1]); if (a.Length > 2) MakePictures(a[1], a[2]); }
+            else if (a.Length == 2 && a[0] == "make") MakeTests(a[1]);
             else if (a.Length == 3 && a[0] == "card") Card(a[1], int.Parse(a[2]));
             else return 2;
             Console.WriteLine(bad == 0 ? "all ok" : bad + " failed");
@@ -148,6 +150,90 @@ namespace Mocha
             Directory.Delete(empty, true);
         }
 
+        /// <summary>The pages for making a package, with a real run in between.</summary>
+        static void MakePictures(string to, string tool)
+        {
+            string own = Path.Combine(tool, "原版");
+            var words = (Dictionary<string, object>)new JavaScriptSerializer().DeserializeObject(new StreamReader(typeof(Test).Assembly.GetManifestResourceStream("words.json"), Encoding.UTF8).ReadToEnd());
+            var said = Flash.Sub(words, "make");
+            foreach (bool dark in new[] { false, true })
+            {
+                string at = Path.Combine(to, dark ? "dark-" : "light-"), next = null;
+                if (Directory.Exists(Path.Combine(tool, "系统"))) Directory.Delete(Path.Combine(tool, "系统"), true);
+                var w = new Window(tool, dark);
+                w.PickFile = delegate { return Path.Combine(own, next); };
+                w.Show();
+                Picture(w, at + "0-make.png");
+                Func<string, Button> button = delegate(string text) { return All<Button>(w).Last(delegate(Button b) { return (b.Content as string) == text; }); };
+                Func<string, bool> says = delegate(string text) { return All<TextBlock>(w).Any(delegate(TextBlock t) { return t.Text.Contains(text); }); };
+                var go = button((string)said["start"]);
+                string image = (string)Flash.Sub(said, "image")["button"], wifi = (string)Flash.Sub(said, "wifi")["button"];
+                Expect(!go.IsEnabled, "nothing is made without an image");
+                next = "x64.wim"; Click(button(image));
+                Pump(.1);
+                Expect(!go.IsEnabled && says("64 位电脑版"), "an image for another processor is refused at once, with the reason");
+                Picture(w, at + "0-make-wrong.png");
+                next = "install.wim"; Click(button(image));
+                Pump(.1);
+                Expect(go.IsEnabled && says("可以用："), "the right one is taken");
+                next = "别的.zip"; Click(button(wifi));
+                Pump(.1);
+                Expect(!go.IsEnabled && says("没有找到无线固件"), "a wrong file for the WLAN chip is refused");
+                next = "小米.zip"; Click(button(wifi));
+                Pump(.1);
+                Expect(go.IsEnabled, "the right one is taken");
+                Picture(w, at + "0-make-chosen.png");
+                Click(go);
+                for (int i = 0; i < 600 && !says((string)said["done"]) && !says("没有做成"); i++) Pump(.1);
+                Picture(w, at + "0-make-done.png");
+                Expect(says((string)said["done"]), "the package is made");
+                Click(button("继续"));
+                Pump(.1);
+                Expect(says("平板要从电脑启动") && !says("平板要先装好启动菜单"), "the notices are those for a package that was made here");
+                w.Close();
+            }
+        }
+
+        // ---- making a package ---------------------------------------------------------------------------
+        static string TryMake(string tool, string image, string firmware, bool uacOff, Action<int, double> say)
+        {
+            try
+            {
+                Make.Run(tool, Path.Combine(tool, "原版", image), firmware == null ? null : Path.Combine(tool, "原版", firmware), uacOff, say ?? delegate { });
+                var p = Flash.Package(tool);
+                return "made " + p["format"] + " " + p["wlan"] + " " + p["uac_off"];
+            }
+            catch (Exception e) { if (!(e is Stop)) Console.WriteLine("      " + e); return Make.Explain(e); }
+        }
+
+        static void MakeTests(string tool)
+        {
+            string last = Path.Combine(tool, "系统"), half = Path.Combine(tool, "系统.制作中"), ours = Path.Combine(tool, @"制作\ours.bin.gz");
+            foreach (var x in new Dictionary<string, string> { { "x64.wim", "64 位电脑版" }, { "newer.wim", "10.0.15063" }, { "changed.wim", "被别人改过" }, { "missing.wim", "少了 1 个文件" },
+                                                               { "half.wim", "不完整" }, { "part.swm", ".swm" }, { "text.wim", "不是 Windows 映像" } })
+            {
+                string answer = TryMake(tool, x.Key, null, false, null);
+                Expect(answer.Contains(x.Value) && !Directory.Exists(half) && !Directory.Exists(last), x.Key + " is refused: " + answer.Replace("\n", " "));
+            }
+            string said = TryMake(tool, "install.wim", "别的.zip", false, null);
+            Expect(said.Contains("没有找到无线固件"), "a ZIP without the firmware: " + said);
+            said = TryMake(tool, "install.wim", null, false, delegate(int n, double p) { if (n == 2) Flash.Stopped = true; });
+            Expect(said == "已经停止" && !Directory.Exists(half) && !Directory.Exists(last), "it can be stopped: " + said);
+            byte[] good = File.ReadAllBytes(ours), bad = (byte[])good.Clone();
+            bad[bad.Length / 2] ^= 1;
+            File.WriteAllBytes(ours, bad);
+            said = TryMake(tool, "install.wim", null, false, null);
+            Expect(said.Contains("重新解压") && !Directory.Exists(half), "a damaged tool is noticed: " + said);
+            File.WriteAllBytes(ours, good);
+            var steps = new List<int>();
+            said = TryMake(tool, "install.wim", null, false, delegate(int n, double p) { if (steps.Count == 0 || steps[steps.Count - 1] != n) steps.Add(n); });
+            Expect(said == "made 3 False False" && steps.SequenceEqual(Enumerable.Range(0, Make.Steps.Length)), "made without WLAN: " + said);
+            said = TryMake(tool, "newer.wim", null, false, null);
+            Expect(said.Contains("10.0.15063") && (bool)Flash.Package(tool)["wlan"] == false && !Directory.Exists(half), "one that cannot be made leaves the last one alone");
+            said = TryMake(tool, "install.wim", @"固件\fw_bcmdhd.bin", true, null);
+            Expect(said == "made 3 True True", "made with WLAN and without user account control: " + said);
+        }
+
         // ---- writing ------------------------------------------------------------------------------------
         static Disk Now(int n) { return Flash.Look(n, Flash.Volumes()); }
 
@@ -231,10 +317,13 @@ namespace Mocha
             said = Try(package, new Disk { Number = d.Number, Bytes = d.Bytes, Changes = d.Changes + 1, Model = d.Model }, 16, true, null);
             Expect(said.Contains("卡换过了") && Now(number).Partitions == 4, "another card than the chosen one is refused: " + said);
 
-            other = Copy(package, "files.tsv.gz", delegate(byte[] x)                    // another content of every file
+            string list = Path.GetFileName((string)Flash.Sub(Flash.Package(package), "windows")["hashes"]);
+            bool packed = list.EndsWith(".gz");
+            other = Copy(package, list, delegate(byte[] x)                              // another content of every file
             {
-                string t = Encoding.UTF8.GetString(Squeeze(x, false));
-                return Squeeze(Encoding.UTF8.GetBytes(string.Join("\n", t.TrimEnd('\n').Split('\n').Select(delegate(string l) { return new string('1', 40) + l.Substring(40); }).ToArray()) + "\n"), true);
+                string t = Encoding.UTF8.GetString(packed ? Squeeze(x, false) : x);
+                byte[] y = Encoding.UTF8.GetBytes(string.Join("\n", t.TrimEnd('\n').Split('\n').Select(delegate(string l) { return new string('1', 40) + l.Substring(40); }).ToArray()) + "\n");
+                return packed ? Squeeze(y, true) : y;
             }, true);
             said = Try(other, d, 16, true, null);
             Expect(said.Contains("请换一张卡") && Flash.Emptied, "a file that is not what it should be is noticed: " + said);

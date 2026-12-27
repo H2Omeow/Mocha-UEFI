@@ -22,7 +22,7 @@ Most documents in this repository are in Chinese.
 
 ## What works
 
-As of 27 December 2026. ✅ and 🚧 were seen on the real tablet.
+As of 28 December 2026. ✅ and 🚧 were seen on the real tablet.
 
 | | Part | Notes |
 | :-: | --- | --- |
@@ -58,17 +58,29 @@ The firmware is based on [U-Boot](https://www.u-boot.org/) and runs after Xiaomi
 
 ## Download
 
-The [release page](https://github.com/H2Omeow/Mocha-UEFI/releases) has the **flash tool** for Windows (10 version 1703 or later, 64-bit) and Linux. It writes a prepared system package to a memory card and reads every file back.
+The [release page](https://github.com/H2Omeow/Mocha-UEFI/releases) has the **flash tool** for Windows (10 version 1703 or later, 64-bit) and Linux. It makes a system for the tablet out of your own Windows image, writes it to a memory card and reads every file back. Its window is in Chinese.
 
-> [!IMPORTANT]
-> **The tool alone does not give you Windows.** Two more things are needed. They contain other people's files and cannot be published here:
->
-> - the **system package**, with Microsoft's Windows and firmware from NVIDIA and Broadcom;
-> - the **firmware with the boot menu**, with Xiaomi's Android kernel.
->
-> For now this repository is for people who want to read the source and join in, not a ready-made installer.
+> [!WARNING]
+> **A system made this way has not been started on a tablet yet.** The drivers in it have all been used on the author's tablet, but not this whole set on top of an untouched image. Try it with an empty card, and please report what happens.
 
-The tool **erases the whole card**.
+You need:
+
+- a Mi Pad 1, and a memory card of 16 GB or more. **The card is erased.**
+- a Windows image: Windows 10 **ARM32**, version **10.0.15035**, Enterprise, en-US, not modified. The tool takes `sources/install.wim`. Microsoft never released this version, so it is **not provided here, and there is no link**. The tool says at once whether an image fits and what is wrong if it does not.
+- optional, for Wi-Fi: Xiaomi's official system package (zip) **V9.2.4.0.KXFCNEK**. The tool takes the firmware of the Wi-Fi chip out of it.
+- `fastboot`, from Google's [Android SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools).
+
+Then:
+
+1. Open the tool, choose the image, and let it make the system package. Keep that package to yourself: Microsoft's files are in it.
+2. Write it to the card.
+3. Switch the tablet off, put the card in, unplug the cable, and hold volume down and power until fastboot shows. Connect the computer and run, in the folder of the tool:
+
+   ```bash
+   fastboot boot 平板固件/带无线-从电脑临时启动.img
+   ```
+
+The first start takes long and restarts in between. **Every restart goes back to Android**; run the command again to let Windows go on. The command changes nothing on the tablet.
 
 ## Build
 

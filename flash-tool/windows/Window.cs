@@ -1,4 +1,4 @@
-// The window of the Windows version: what one has to know -> where to -> which card -> the last question -> writing -> the end.
+// The window of the Windows version: (making the system package, if there is none ->) what one has to know -> where to -> which card -> the last question -> writing -> the end.
 // The words are those of the Linux version (app/words.json, a resource of the program). The card is written by Flash.cs on a second thread.
 using System;
 using System.Collections.Generic;
@@ -135,6 +135,17 @@ namespace Mocha
 
         IEnumerable<Dictionary<string, object>> List(string name) { foreach (var x in (object[])words[name]) yield return (Dictionary<string, object>)x; }
 
+        static bool Is(Dictionary<string, object> x, string name, bool otherwise) { object v; return x.TryGetValue(name, out v) ? (bool)v : otherwise; }
+
+        /// <summary>What is said about this package: one that was made here ("made") is started and equipped differently from one that was given as a whole.</summary>
+        IEnumerable<Dictionary<string, object>> ListFor(string name)
+        {
+            string kind = Convert.ToInt32(package["format"]) == 3 ? "made" : "given";
+            bool off = Is(package, "uac_off", true);
+            foreach (var n in List(name))
+                if ((!n.ContainsKey("only") || (string)n["only"] == kind) && Is(n, "uac_off", off) == off && !(n.ContainsKey("untested") && Is(package, "tested_on_tablet", false))) yield return n;
+        }
+
         static Stream Resource(string name) { return Assembly.GetExecutingAssembly().GetManifestResourceStream(name); }
 
         public Window(string folder, bool dark)
@@ -181,10 +192,10 @@ namespace Mocha
 
             problem = Flash.Unfit();
             if (problem == null)
-                if (!File.Exists(Path.Combine(folder, @"系统\package.json"))) problem = (string)words["no_package"];
-                else
+                if (File.Exists(Path.Combine(folder, @"系统\package.json")))
                     try { package = Flash.Package(folder); } catch (Stop e) { problem = e.Message; }
-            Notices();
+                else if (!Make.Possible(folder)) problem = (string)words["no_package"];
+            if (package == null && problem == null) Making(); else Notices();
         }
 
         UIElement Sign(string icon, string colour, string title, string text)
@@ -196,6 +207,94 @@ namespace Mocha
             return Stack(12, a, b, c);
         }
 
+        // ---- 0: making the package ----------------------------------------------------------------------
+        string image, firmware;
+        CheckBox noUac;
+        Button make;
+        bool badFirmware;
+        /// <summary>Asks for a file; the tests put their own answer here.</summary>
+        public Func<string, string, string> PickFile = delegate(string title, string filter)
+        {
+            var d = new OpenFileDialog { Title = title, Filter = filter };
+            return d.ShowDialog() == true ? d.FileName : null;
+        };
+
+        /// <summary>A heading, what it is about, and a row with a button and what was chosen.</summary>
+        UIElement Choice(Dictionary<string, object> w, string filter, Func<string, string> look)
+        {
+            var name = Say("还没有选", 15, "Text", true);
+            var about = Say("", 13.5, "Dim");
+            about.Visibility = Visibility.Collapsed;
+            var pick = Press((string)w["button"], "Quiet", delegate
+            {
+                string path = PickFile((string)w["title"], filter);
+                if (path == null) return;
+                string bad = null, good = null;
+                try { good = look(path); } catch (Stop e) { bad = e.Message; } catch (IOException e) { bad = "打不开：" + e.Message; } catch (UnauthorizedAccessException e) { bad = "打不开：" + e.Message; }
+                name.Text = Path.GetFileName(path);
+                about.Text = bad ?? good;
+                about.Visibility = Visibility.Visible;
+                about.SetResourceReference(TextBlock.ForegroundProperty, bad != null ? "Red" : "Dim");
+                make.IsEnabled = image != null && !badFirmware;
+            });
+            pick.HorizontalAlignment = HorizontalAlignment.Left;
+            return Stack(8, Say((string)w["title"], 16, "Text", true), Say((string)w["text"], 13.5, "Dim"), Group(Stack(10, Stack(2, name, about), pick)));
+        }
+
+        public void Making()
+        {
+            var w = (Dictionary<string, object>)words["make"];
+            image = firmware = null;
+            badFirmware = false;
+            make = Press((string)w["start"], "Main", StartMaking);
+            make.IsEnabled = false;
+            var uac = (Dictionary<string, object>)w["uac"];
+            noUac = new CheckBox { Content = Stack(2, Say((string)uac["title"], 15, "Text", true), Say((string)uac["text"], 13.5, "Dim")) };
+            AutomationProperties.SetName(noUac, (string)uac["title"]);
+            var a = Choice((Dictionary<string, object>)w["image"], "Windows 映像|*.wim;*.esd;*.swm|所有文件|*.*", delegate(string path)
+            {
+                image = null;
+                var i = Make.Look(folder, path);
+                image = path;
+                return "可以用：" + i.Name + "，" + i.Version;
+            });
+            var b = Choice((Dictionary<string, object>)w["wifi"], "无线固件|fw_bcmdhd.bin;*.zip", delegate(string path)
+            {
+                badFirmware = true;                                                     // chosen, but not good: then nothing is made without saying so
+                Make.LookFirmware(folder, path);
+                badFirmware = false;
+                firmware = path;
+                return "可以用，做好以后有 WiFi";
+            });
+            Action previous = null;
+            if (package != null) previous = Targets;
+            Show(Title, Stack(18, Say((string)w["title"], 26, "Text", true), Say((string)w["intro"], 14), a, b, Group(noUac), Say((string)w["room"], 13.5, "Dim")), make, previous);
+        }
+
+        void StartMaking()
+        {
+            string from = image, chip = firmware;
+            bool off = noUac.IsChecked == true;
+            Progress(Make.Steps, false);
+            Begin("制作 " + Path.GetFileName(from) + (chip == null ? "，没有 WiFi" : "，有 WiFi") + (off ? "，关用户账户控制" : ""));
+            double seconds = 0;
+            Work(delegate(Action<int, double> say) { seconds = Make.Run(folder, from, chip, off, say); }, delegate(string error) { Made(error, seconds, chip != null); });
+        }
+
+        public void Made(string error, double seconds, bool wifi)
+        {
+            if (error == null)
+                try { package = Flash.Package(folder); } catch (Stop e) { error = e.Message; }
+            if (error != null)
+            {
+                KeepLog();
+                Show("结果", Sign("cross", "Red", "没有做成", error), Press("回去重选", "Main", Making), null);
+            }
+            else
+                Show("结果", Sign("good", "Green", (string)((Dictionary<string, object>)words["make"])["done"], "用了 " + Math.Max(1, Math.Round(seconds / 60)) + " 分钟，" + (wifi ? "有 WiFi。" : "没有 WiFi。") + "接下来可以写卡了。"),
+                     Press("继续", "Main", Notices), null);
+        }
+
         // ---- 1: what one has to know --------------------------------------------------------------------
         public void Notices()
         {
@@ -205,17 +304,16 @@ namespace Mocha
                 return;
             }
             var rows = new List<UIElement>();
-            foreach (var n in List("notices"))
+            foreach (var n in ListFor("notices"))
             {
-                object tested;
-                if (n.ContainsKey("untested") && package.TryGetValue("tested_on_tablet", out tested) && (bool)tested) continue;
                 rows.Add(Row(new Border { Width = 26, Child = Glyph((string)n["icon"]) }, Stack(3, Say((string)n["title"], 15, "Text", true), Say((string)n["text"], 13.5, "Dim"))));
             }
             var go = Press("我看完了，继续", "Main", Targets);
             go.IsEnabled = false;
             var boxes = new List<CheckBox>();
-            foreach (string text in (object[])words["agree"])
+            foreach (var a in ListFor("agree"))
             {
+                string text = (string)a["text"];
                 var c = new CheckBox { Content = Say(text, 14.5) };
                 AutomationProperties.SetName(c, text);
                 c.Click += delegate { go.IsEnabled = boxes.TrueForAll(delegate(CheckBox b) { return b.IsChecked == true; }); };
@@ -243,7 +341,9 @@ namespace Mocha
                 b.Click += delegate { Cards(); };
                 all.Add(b);
             }
-            Show("选择位置", Stack(16, all.ToArray()), null, Notices);
+            Button again = null;
+            if (Convert.ToInt32(package["format"]) == 3 && Make.Possible(folder)) again = Press((string)((Dictionary<string, object>)words["make"])["again"], "Quiet", Making);
+            Show("选择位置", Stack(16, all.ToArray()), again, Notices);
         }
 
         // ---- 3: which card ------------------------------------------------------------------------------
@@ -404,23 +504,28 @@ namespace Mocha
         Button stop;
         List<Grid> steps;
         int at;
+        string[] names;
+        bool WritesCard { get { return names == Flash.Steps; } }
 
-        public void Progress(bool data)
+        public void Progress(bool data) { Progress(Flash.Steps, !data); }
+
+        public void Progress(string[] what, bool noData)
         {
+            names = what;
             doing = Say("正在开始", 26, "Text", true);
             percent = Say("", 50);
             percent.FontWeight = FontWeights.Light;
             percent.HorizontalAlignment = HorizontalAlignment.Center;
             bar = new ProgressBar { Maximum = 1 };
             AutomationProperties.SetName(bar, "进度");
-            hint = Say("不要拔卡，不要关电脑。", 14, "Dim");
+            hint = Say(WritesCard ? "不要拔卡，不要关电脑。" : "原来的映像不会被改动。", 14, "Dim");
             steps = new List<Grid>();
             var rows = new StackPanel { Margin = new Thickness(18, 8, 18, 14) };
-            for (int i = 0; i < Flash.Steps.Length; i++)
+            for (int i = 0; i < names.Length; i++)
             {
-                var r = Row(new Border { Width = 22, Child = Glyph("wait", 15, "Dim") }, Say(Flash.Steps[i], 14, "Dim"), 12);
+                var r = Row(new Border { Width = 22, Child = Glyph("wait", 15, "Dim") }, Say(names[i], 14, "Dim"), 12);
                 r.Margin = new Thickness(0, 7, 0, 0);
-                if (i == 5 && !data) r.Visibility = Visibility.Collapsed;
+                if (i == 5 && noData) r.Visibility = Visibility.Collapsed;
                 steps.Add(r);
                 rows.Children.Add(r);
             }
@@ -428,7 +533,7 @@ namespace Mocha
             ((Border)((StackPanel)frame.Child).Children[0]).Padding = new Thickness(0);
             at = -1;
             stop = Press("停止", "Quiet", AskStop);
-            Show("正在写卡", Stack(14, doing, percent, bar, hint, frame), stop, null);
+            Show(WritesCard ? "正在写卡" : "正在制作", Stack(14, doing, percent, bar, hint, frame), stop, null);
         }
 
         public void Step(int n, double part)
@@ -443,39 +548,52 @@ namespace Mocha
                     ((TextBlock)steps[i].Children[1]).FontWeight = i == n ? FontWeights.SemiBold : FontWeights.Normal;
                 }
                 at = n;
-                doing.Text = Flash.Steps[n];
+                doing.Text = names[n];
             }
-            bar.IsIndeterminate = false;
+            bar.IsIndeterminate = !WritesCard && part < 0;
             bar.Value = Math.Max(0, part);
             percent.Text = part < 0 ? "…" : Math.Floor(part * 100) + "%";
-            hint.Text = part >= 1 ? "正在收尾，可能要几分钟。不要拔卡，不要关电脑。" : "不要拔卡，不要关电脑。";
+            if (WritesCard) hint.Text = part >= 1 ? "正在收尾，可能要几分钟。不要拔卡，不要关电脑。" : "不要拔卡，不要关电脑。";
+        }
+
+        void Begin(string about)
+        {
+            log.Clear();
+            log.Add(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + about + "，Windows " + Environment.OSVersion.Version);
+            Flash.Log = delegate(string s) { lock (log) log.Add(DateTime.Now.ToString("HH:mm:ss ") + s); };
         }
 
         void Start(Disk c, int cGiB, bool data)
         {
             Progress(data);
-            log.Clear();
-            log.Add(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + c.Model + " " + c.Bytes + " " + c.Bus + "，C " + cGiB + (data ? "，有 D 盘" : "，没有 D 盘") + "，Windows " + Environment.OSVersion.Version);
-            Flash.Log = delegate(string s) { lock (log) log.Add(DateTime.Now.ToString("HH:mm:ss ") + s); };
+            Begin(c.Model + " " + c.Bytes + " " + c.Bus + "，C " + cGiB + (data ? "，有 D 盘" : "，没有 D 盘"));
+            Flash.Result done = null;
+            Work(delegate(Action<int, double> say) { done = Flash.Run(folder, c, cGiB, data, say); }, delegate(string error) { Finished(error, done, c); });
+        }
+
+        /// <summary>Does the job on a second thread, shows how far it is, and says in the end what went wrong, or null.</summary>
+        void Work(Action<Action<int, double>> job, Action<string> then)
+        {
             var last = Stopwatch.StartNew();
             int before = -1;
+            var steps = names;
+            bool onCard = WritesCard;
             work = new Thread(delegate()
             {
-                Flash.Result done = null;
                 Exception error = null;
                 try
                 {
-                    done = Flash.Run(folder, c, cGiB, data, delegate(int n, double part)
+                    job(delegate(int n, double part)
                     {
                         if (n == before && part < 1 && last.ElapsedMilliseconds < 200) return;       // not more than the eye can follow
-                        if (n != before) Flash.Log(Flash.Steps[n]);
+                        if (n != before) Flash.Log(steps[n]);
                         before = n;
                         last.Restart();
                         Dispatcher.BeginInvoke(new Action(delegate { if (work != null) Step(n, part); }));
                     });
                 }
                 catch (Exception e) { error = e; Flash.Log(e.ToString()); }
-                Dispatcher.BeginInvoke(new Action(delegate { work = null; Finished(error == null ? null : Flash.Explain(error), done, c); }));
+                Dispatcher.BeginInvoke(new Action(delegate { work = null; then(error == null ? null : onCard ? Flash.Explain(error) : Make.Explain(error)); }));
             });
             work.IsBackground = true;
             work.Start();
@@ -483,7 +601,7 @@ namespace Mocha
 
         void AskStop()
         {
-            Question("要停止吗？", Say(at > 0 ? "停止以后，这张卡会是空的，要重新写一次才能用。" : "现在停止，卡里的东西还没有动。"), null, "继续写", "停止", delegate
+            Question("要停止吗？", Say(!WritesCard ? "做到一半的东西会删掉，以后可以重新做。" : at > 0 ? "停止以后，这张卡会是空的，要重新写一次才能用。" : "现在停止，卡里的东西还没有动。"), null, "继续", "停止", delegate
             {
                 if (work == null) return;
                 Flash.Stopped = true;
@@ -523,7 +641,7 @@ namespace Mocha
                 all.Add(Sign("good", "Green", "写好了", "用了 " + Math.Max(1, Math.Round(done.Seconds / 60)) + " 分钟。" + done.Files + " 个文件已经从卡上读回来，全部一致。"));
                 all.Add(Say("接下来", 16, "Text", true));
                 var rows = new List<UIElement>();
-                foreach (var n in List("next"))
+                foreach (var n in ListFor("next"))
                     rows.Add(Row(new Border { Width = 26, Child = Say((rows.Count + 1).ToString(), 19, "Accent", true) }, Stack(3, Say((string)n["title"], 15, "Text", true), Say((string)n["text"], 13.5, "Dim"))));
                 all.Add(Group(rows.ToArray()));
                 button = Press("安全弹出", "Main", delegate

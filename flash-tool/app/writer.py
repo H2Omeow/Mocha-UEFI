@@ -10,6 +10,8 @@ Only a removable USB disk or an SD card in a card slot is accepted, never one th
 gave the card when it was put in (diskseq) must still be the one that the user has seen, so a card changed meanwhile is refused.
 The order of the work: the old partition table goes first and the new one comes last. So the desktop mounts nothing meanwhile, and a card
 whose writing broke off is an empty card, not half a system.
+A package that was made here out of the user's own image (maker.py, format 3) has two WIMs: a small one with the list of all files and with ours,
+and the image as it was (windows.base), in which wimlib finds the rest.
 In the end every file is read back from the card: wimlib reads the whole volume and keeps what differs from the package; nothing may be left.
 """
 import argparse
@@ -140,7 +142,7 @@ def package(folder):
         p = json.loads((folder / '系统/package.json').read_text())
     except (OSError, ValueError):
         raise Stop('系统包不完整：找不到 系统/package.json。请重新复制整个刷机包')
-    need(p.get('format') == 2, '这个系统包是给别的版本的工具用的')
+    need(p.get('format') in (2, 3), '这个系统包是给别的版本的工具用的')
     return p
 
 
@@ -319,7 +321,8 @@ def flash(folder, card, c_gib, data, tools_check=True):
         at(2, 0)
         h, where, total = hashlib.sha256(), 0, p['esp']['bytes']
         need(total == ESP_SIZE, '系统包里的启动分区大小不对')
-        with gzip.open(Path(folder) / p['esp']['file']) as f:
+        esp = Path(folder) / p['esp']['file']
+        with gzip.open(esp) if esp.suffix == '.gz' else open(esp, 'rb') as f:
             while block := f.read(4 * MIB):
                 h.update(block)
                 put(card.fd, block, ESP_AT + where)
@@ -332,7 +335,7 @@ def flash(folder, card, c_gib, data, tools_check=True):
         run('mkntfs', '-Q', '-F', '-q', '-s', SECTOR, '-c', 4096, '-H', 255, '-S', 63, '-p', WINDOWS_AT // SECTOR, '-L', 'Windows', volume)
         at(4, 0)
         wim = Path(folder) / p['windows']['file']
-        said = wimlib(folder, 'apply', wim, p['windows']['index'], volume, '--strict-acls',
+        said = wimlib(folder, 'apply', wim, p['windows']['index'], volume, '--strict-acls', *(['--ref=' + str(Path(folder) / p['windows']['base'])] if 'base' in p['windows'] else []),
                       progress=lambda what, x: every(4)(x) if what == 'Extracting' else None)
         need('to NTFS volume' in said, 'wimlib 没有按 NTFS 卷写入')
         if data:
@@ -387,7 +390,7 @@ def compare(folder, p, volume, progress):
         kept = Path(tmp) / 'read-back.wim'
         try:
             wimlib(folder, 'capture', volume, kept, 'read-back', '--delta-from=' + str(Path(folder) / p['windows']['file']), '--compress=none', '--no-check',
-                   '--config=' + str(Path(folder) / p['windows']['capture']), '--strict-acls', progress=lambda what, x: progress(min(x, .99)))
+                   *(['--delta-from=' + str(Path(folder) / p['windows']['base'])] if 'base' in p['windows'] else []), '--config=' + str(Path(folder) / p['windows']['capture']), '--strict-acls', progress=lambda what, x: progress(min(x, .99)))
         except Stop as e:
             if stopped.is_set():
                 raise
@@ -402,7 +405,7 @@ def compare(folder, p, volume, progress):
 
 def listing(folder, wim, index):
     """(number of entries, SHA-256 over what `dir --detailed` says of every one of them: name, attributes, access rights, times, links and the
-    hash of the content; not where a WIM keeps it)"""
+    hash of the content; not where a WIM keeps it, and not "compressed": wimlib does not write that to NTFS)"""
     program, env = wim_tool(folder)
     q = subprocess.Popen([program, 'dir', str(wim), str(index), '--detailed'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
     h, n, entry = hashlib.sha256(), 0, []
@@ -416,6 +419,10 @@ def listing(folder, wim, index):
         if re.match(r'-{20,}$', line):
             end()
             entry = []
+        elif 'FILE_ATTRIBUTE_COMPRESSED' in line:
+            continue
+        elif line.startswith('Attributes'):
+            entry.append(re.sub(r'0x([0-9a-f]+)', lambda m: f'0x{int(m[1], 16) & ~0x800:08x}', line))
         elif not re.match(r'\s*(Last Access Time|Link Group ID|Uncompressed size|Compressed size|Offset in WIM|Part Number|Reference Count|Flags)\s*=', line):
             entry.append(line)
     end()

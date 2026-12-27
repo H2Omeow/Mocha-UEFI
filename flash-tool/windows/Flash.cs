@@ -102,6 +102,10 @@ namespace Mocha
         public static extern IntPtr WIMCreateFile(string path, uint access, uint how, uint flags, uint compression, out uint result);
         [DllImport(W, CharSet = CharSet.Unicode, SetLastError = true)]
         public static extern bool WIMSetTemporaryPath(IntPtr wim, string path);
+        [DllImport(W, CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool WIMSetReferenceFile(IntPtr wim, string path, uint flags);
+        [DllImport(W, CharSet = CharSet.Unicode, SetLastError = true)]
+        public static extern bool WIMExtractImagePath(IntPtr image, string from, string to, uint flags);
         [DllImport(W, SetLastError = true)]
         public static extern IntPtr WIMLoadImage(IntPtr wim, uint index);
         [DllImport(W, CharSet = CharSet.Unicode, SetLastError = true)]
@@ -134,7 +138,7 @@ namespace Mocha
         public static Action<string> Log = delegate { };
 
         public static void Need(bool ok, string why) { if (!ok) throw new Stop(why); }
-        static Win32Exception Last() { return new Win32Exception(Marshal.GetLastWin32Error()); }
+        public static Win32Exception Last() { return new Win32Exception(Marshal.GetLastWin32Error()); }
         static void Check() { Need(!Stopped, "已经停止"); }
 
         // ---- cards --------------------------------------------------------------------------------------
@@ -276,7 +280,7 @@ namespace Mocha
                 if (e is IOException || e is UnauthorizedAccessException) throw new Stop("系统包不完整：找不到 系统\\package.json。请重新复制整个刷机包");
                 throw new Stop("系统包不完整：系统\\package.json 坏了。请重新复制整个刷机包");
             }
-            Need(p.ContainsKey("format") && Convert.ToInt32(p["format"]) == 2, "这个系统包是给别的版本的工具用的");
+            Need(p.ContainsKey("format") && (Convert.ToInt32(p["format"]) == 2 || Convert.ToInt32(p["format"]) == 3), "这个系统包是给别的版本的工具用的");
             return p;
         }
 
@@ -452,7 +456,7 @@ namespace Mocha
             finally { Native.CloseHandle(token); }
         }
 
-        static void Apply(string file, uint index, string root, Action<double> progress)
+        static void Apply(string file, string rest, uint index, string root, Action<double> progress)
         {
             uint result;
             string tmp = Path.Combine(Path.GetTempPath(), "mocha-flash-" + Guid.NewGuid().ToString("N"));
@@ -471,6 +475,7 @@ namespace Mocha
                 if (wim == IntPtr.Zero) throw Last();
                 if (!Native.WIMSetTemporaryPath(wim, tmp)) throw Last();
                 if (Native.WIMRegisterMessageCallback(wim, back, IntPtr.Zero) == 0xFFFFFFFF) throw Last();
+                if (rest != null && !Native.WIMSetReferenceFile(wim, rest, 0x00010000)) throw Last();      // WIM_REFERENCE_APPEND: what the small one does not have is in the image of the user
                 image = Native.WIMLoadImage(wim, index);
                 if (image == IntPtr.Zero) throw Last();
                 bool ok = Native.WIMApplyImage(image, root, 0);
@@ -499,12 +504,18 @@ namespace Mocha
             Lock(v).Dispose();
         }
 
+        static Stream Unpacked(string file)
+        {
+            Stream f = File.OpenRead(file);
+            return file.EndsWith(".gz") ? new GZipStream(f, CompressionMode.Decompress) : f;
+        }
+
         /// <summary>Reads every file of the list back and compares size and SHA-1. Names that lead to the same file are read once.</summary>
         static int Compare(string list, string root, Action<double> progress)
         {
             var rows = new List<string[]>();
             long total = 0, done = 0;
-            using (var r = new StreamReader(new GZipStream(File.OpenRead(list), CompressionMode.Decompress), Encoding.UTF8))
+            using (var r = new StreamReader(Unpacked(list), Encoding.UTF8))
                 for (string line; (line = r.ReadLine()) != null;)
                 {
                     rows.Add(line.Split(new[] { '\t' }, 3));
@@ -610,7 +621,7 @@ namespace Mocha
                     var first = new byte[512];
                     var block = new byte[Block];
                     using (var h = SHA256.Create())
-                    using (var f = new GZipStream(File.OpenRead(At(folder, esp["file"])), CompressionMode.Decompress))
+                    using (var f = Unpacked(At(folder, esp["file"])))
                     {
                         for (long done = 0; done < EspSize; done += Block)
                         {
@@ -641,7 +652,7 @@ namespace Mocha
                     Format(root, seen.Removable, "NTFS", "Windows", 4096);
 
                     at(4);
-                    Apply(At(folder, windows["file"]), Convert.ToUInt32(windows["index"]), root, delegate(double x) { say(4, x); });
+                    Apply(At(folder, windows["file"]), windows.ContainsKey("base") ? At(folder, windows["base"]) : null, Convert.ToUInt32(windows["index"]), root, delegate(double x) { say(4, x); });
 
                     if (data)
                     {
