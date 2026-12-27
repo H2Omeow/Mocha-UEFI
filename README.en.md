@@ -58,7 +58,7 @@ The firmware is based on [U-Boot](https://www.u-boot.org/) and runs after Xiaomi
 
 ## Download
 
-[Releases](../../releases) has the **flash tool** for Windows (10 version 1703 or later, 64-bit) and Linux. It writes a prepared system package to a memory card and reads every file back.
+The [release page](https://github.com/H2Omeow/Mocha-UEFI/releases) has the **flash tool** for Windows (10 version 1703 or later, 64-bit) and Linux. It writes a prepared system package to a memory card and reads every file back.
 
 > [!IMPORTANT]
 > **The tool alone does not give you Windows.** Two more things are needed. They contain other people's files and cannot be published here:
