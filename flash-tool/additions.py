@@ -204,6 +204,8 @@ def wlan_pieces(driver, firmware):
 def variant(raw, rights, contents, folders):
     """(pieces of windows.wim as [(what, bytes)], the list of the files for Windows)"""
     m = wim.Metadata(raw)
+    for _, n in m.walk():                                               # wimlib writes neither to NTFS, and the card that works has neither: the hint which
+        n.extra, n.attributes = b'', n.attributes & ~0x800              # catalogue has the signature of a file ($CI.CATALOGHINT), and "compressed"
     mine, dll = wim.Metadata(rights), '/Windows/System32/HalExtTegra2.dll'
     like = lambda p: mine.find({'/Windows/System32/mochatmr.dll': dll, SETUP: '/Windows/Setup', SETUP + '/SetupComplete.cmd': '/Windows/Setup/State/State.ini'}.get(p, p))
     for f in sorted(folders, key=len):

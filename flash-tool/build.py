@@ -593,17 +593,46 @@ def sources():
     return sorted(p for p in HERE.rglob('*') if p.is_file() and p.name not in ('receipt.json', 'README.md') and '__pycache__' not in p.parts)
 
 
+def tool():
+    """A new tool for 刷机包; the system in it stays. (listing_sha256 is what the tool of today makes of the same WIM.)"""
+    need(subprocess.run(['pgrep', '-f', '刷系统.py|writer.py'], capture_output=True).returncode, 'the tool is open; close it first')
+    receipt, path = json.loads((HERE / 'receipt.json').read_text()), PACKAGE / '系统/package.json'
+    p, made = json.loads(path.read_text()), json.loads((OUT / 'system.json').read_text())
+    need(sha_file(PACKAGE / '系统/windows.wim') == p['files']['系统/windows.wim']['sha256'] == made['windows']['sha256'], '刷机包 has another system')
+    for name in ('刷系统.py', 'maker.py', 'writer.py', 'words.json'):
+        shutil.copyfile(HERE / 'app' / name, PACKAGE / '程序' / name)
+    entries, there = writer.listing(PACKAGE, PACKAGE / '系统/windows.wim', 1)
+    need(entries == p['windows']['entries'], 'another number of files')
+    p['windows']['listing_sha256'] = made['windows']['listing_sha256'] = there
+    path.write_text(json.dumps(p, indent=1, ensure_ascii=False) + '\n')
+    (OUT / 'system.json').write_text(json.dumps(made, indent=1, ensure_ascii=False) + '\n')
+    receipt['files'].update({q.relative_to(PACKAGE).as_posix(): sha_file(q) for q in (path, *(PACKAGE / '程序').glob('*.*')) if q.is_file()})
+    receipt['system_json_sha256'] = sha_file(OUT / 'system.json')
+    (HERE / 'receipt.json').write_text(json.dumps(receipt, indent=1, ensure_ascii=False) + '\n')
+    changed()
+
+
+def changed():
+    """The tool or what is published has changed, 刷机包 has not: only that part of the receipt is new."""
+    receipt, made = json.loads((HERE / 'receipt.json').read_text()), OUT / 'additions'
+    receipt['sources'] = {p.relative_to(ROOT).as_posix(): sha_file(p) for p in sources()}
+    receipt['published'] = dict(made=time.strftime('%Y-%m-%dT%H%M%S%z'), files={n: sha_file(made / n) for n in ('additions.json', 'ours.bin.gz')}, boot_firmware=sha_file(WIFI_FIRMWARE))
+    (HERE / 'receipt.json').write_text(json.dumps(receipt, indent=1, ensure_ascii=False) + '\n')
+    say('receipt', sha_file(HERE / 'receipt.json')[:16])
+
+
 def verify():
     receipt = json.loads((HERE / 'receipt.json').read_text())
     there = {p.relative_to(PACKAGE).as_posix(): sha_file(p) for p in PACKAGE.rglob('*') if p.is_file() and PACKAGE / '日志' not in p.parents}
     need(there == receipt['files'], '刷机包 differs: ' + ', '.join(sorted(k for k in {*there, *receipt['files']} if there.get(k) != receipt['files'].get(k))[:6]))
     now = {p.relative_to(ROOT).as_posix(): sha_file(p) for p in sources()}
     need(now == receipt['sources'], 'sources differ: ' + ', '.join(sorted(k for k in {*now, *receipt['sources']} if now.get(k) != receipt['sources'].get(k))))
+    need('published' not in receipt or all(sha_file(OUT / 'additions' / n) == h for n, h in receipt['published']['files'].items()), 'additions differ')
     writer.check_package(PACKAGE, writer.package(PACKAGE), lambda _: None)
     say('OK:', len(there), 'files')
 
 
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    cli.add_argument('what', choices=('system', 'place', 'package', 'verify'))
+    cli.add_argument('what', choices=('system', 'place', 'package', 'tool', 'changed', 'verify'))
     globals()[cli.parse_args().what]()

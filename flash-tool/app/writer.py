@@ -405,7 +405,7 @@ def compare(folder, p, volume, progress):
 
 def listing(folder, wim, index):
     """(number of entries, SHA-256 over what `dir --detailed` says of every one of them: name, attributes, access rights, times, links and the
-    hash of the content; not where a WIM keeps it)"""
+    hash of the content; not where a WIM keeps it, and not "compressed": wimlib does not write that to NTFS)"""
     program, env = wim_tool(folder)
     q = subprocess.Popen([program, 'dir', str(wim), str(index), '--detailed'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
     h, n, entry = hashlib.sha256(), 0, []
@@ -419,6 +419,10 @@ def listing(folder, wim, index):
         if re.match(r'-{20,}$', line):
             end()
             entry = []
+        elif 'FILE_ATTRIBUTE_COMPRESSED' in line:
+            continue
+        elif line.startswith('Attributes'):
+            entry.append(re.sub(r'0x([0-9a-f]+)', lambda m: f'0x{int(m[1], 16) & ~0x800:08x}', line))
         elif not re.match(r'\s*(Last Access Time|Link Group ID|Uncompressed size|Compressed size|Offset in WIM|Part Number|Reference Count|Flags)\s*=', line):
             entry.append(line)
     end()
