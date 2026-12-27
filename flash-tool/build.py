@@ -560,7 +560,7 @@ def package():
         (PACKAGE / d).mkdir(parents=True, exist_ok=True)
     shutil.copy2(HERE / '刷系统', PACKAGE / '刷系统')
     shutil.copyfile(WINDOWS_TOOL, PACKAGE / '刷系统.exe')
-    for name in ('刷系统.py', 'writer.py', 'words.json'):
+    for name in ('刷系统.py', 'maker.py', 'writer.py', 'words.json'):
         shutil.copyfile(HERE / 'app' / name, PACKAGE / '程序' / name)
     put_tools(PACKAGE / '程序/tools')
     for name in ('windows.wim', 'esp.img.gz', 'files.tsv.gz'):                          # the same file, not a second gigabyte

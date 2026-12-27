@@ -8,6 +8,7 @@ What goes: text sources by their ending, from the folders of this project. What 
 Names of this computer and of the tablet become placeholders. If something private is left over, nothing is written.
 """
 import argparse
+import gzip
 import os
 from pathlib import Path
 import re
@@ -19,7 +20,11 @@ HOME = str(Path.home())
 SERIAL = re.search(r"SERIAL = '(\w+)'", (ROOT / 'launcher/mocha_boot.py').read_text())[1]
 ENDINGS = {'py', 'c', 'h', 'md', 'patch', 'S', 'asl', 'inf', 'ld', 'config', 'cmd', 'sh', 'cpp', 'def', 'cs', 'ps1', 'manifest', 'xaml', 'cmake', 'dtsi', 'asm', 'rc', 'ini', 'cdf', 'inc', 'desktop', 'java', 'xml'}
 ALSO = {'Makefile', 'flash-tool/刷系统', 'flash-tool/app/words.json', 'cpu-gpu-check/README.txt', 'x86run/src/setup/说明.txt'}
-BINARY = ('control-center/assets/app.ico',)                               # drawn by tools/icon.py
+BINARY = {'control-center/assets/app.ico': 'control-center/assets/app.ico',                    # drawn by tools/icon.py
+          # what the flash tool needs to make a system package (flash-tool/additions.py check looks for foreign bytes and private words in it) ...
+          'flash-tool/made/additions.json': 'build/flash-tool/additions/additions.json', 'flash-tool/made/ours.bin.gz': 'build/flash-tool/additions/ours.bin.gz',
+          # ... and the boot firmware, U-Boot with the sources that are in this repository (triad-r7/wifi-desk4)
+          'flash-tool/made/boot.img': 'build/windows-triad-r7/tf-ap-desk4-wifi-1/mocha-tf-ap-desk4-wifi-1.img'}
 NOT_FOLDERS = {'.deps', 'build', '.build', '刷机包', '__pycache__', '.claude', '.hidden', 'media', 'stage', 'configs',
                '驱动', '软件', '系统', '测试', '说明', 'UEFI'}      # the last six: links that 整理.py makes
 NOT_FILES = {r'HANDOFF.*|CURRENT\.md|CLEANUP.*|看这里\.md|EXPERIMENT-HOLDS\.md|PASSIVE-FIELD\.md': 'working notes',
@@ -101,8 +106,12 @@ def main():
         sys.exit('nothing written:\n' + '\n'.join(problems) + f'\n{len(problems)} problems')
     if a.list:
         return
-    for n in BINARY:
-        out[n] = ((ROOT / n).read_bytes(), False)
+    for n, place in BINARY.items():
+        out[n] = ((ROOT / place).read_bytes(), False)
+        raw = gzip.decompress(out[n][0]) if n.endswith('.gz') else out[n][0]
+        for w in (SERIAL, *WORDS.read_text().split(), Path.home().name):
+            if any(w.lower().encode(form) in raw.lower() for form in ('utf-8', 'utf-16-le')):
+                sys.exit(f'nothing written: a private word in {n}')
     extra = Path(__file__).with_name('repo')                                # the files that are only for the repository
     for p in sorted(extra.rglob('*')):
         if p.is_file():

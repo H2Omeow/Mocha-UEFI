@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -B
-"""小米平板 1 刷系统工具：看注意事项 → 选刷到哪里 → 选卡 → 确认 → 写入。
+"""小米平板 1 刷系统工具：（没有系统包时先制作）→ 看注意事项 → 选刷到哪里 → 选卡 → 确认 → 写入。
 
 Only the window. The card is written by writer.py, which is started with pkexec and asks for the password of this computer; it checks
 everything about the card once more. --demo FILE CARD practises with a plain file instead of a card (tests/).
@@ -18,6 +18,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import maker  # noqa: E402
 import writer  # noqa: E402
 
 PACKAGE = HERE.parent
@@ -44,8 +45,15 @@ def room(n):
     return f'{n / writer.GIB:.0f} GB' if n >= 10 * writer.GIB else f'{n / writer.GIB:.1f} GB'
 
 
+def words_for(p, name):
+    """What is said about this package: one that was made here ("made") is started and equipped differently from one that was given as a whole."""
+    kind = 'made' if p.get('format') == 3 else 'given'
+    return [n for n in WORDS[name] if n.get('only', kind) == kind and n.get('uac_off', p.get('uac_off', True)) == p.get('uac_off', True)
+            and not (n.get('untested') and p.get('tested_on_tablet'))]
+
+
 def notices(p):
-    return [(ICONS[n['icon']], n['title'], n['text']) for n in WORDS['notices'] if not (n.get('untested') and p.get('tested_on_tablet'))]
+    return [(ICONS[n['icon']], n['title'], n['text']) for n in words_for(p, 'notices')]
 
 
 def label(text, *css, **props):
@@ -72,8 +80,11 @@ class Window(Adw.ApplicationWindow):
         self.demo, self.process, self.card, self.cards, self.seen, self.log = demo, None, None, [], None, []
         self.problem = None
         try:
-            writer.need((PACKAGE / '系统/package.json').exists(), WORDS['no_package'])
-            self.package = writer.package(PACKAGE)
+            self.package = {}
+            if (PACKAGE / '系统/package.json').exists():
+                self.package = writer.package(PACKAGE)
+            else:
+                writer.need(self.can_make(), WORDS['no_package'])
         except writer.Stop as e:
             self.package, self.problem = {}, str(e)
         self.pages = Adw.NavigationView()
@@ -83,7 +94,7 @@ class Window(Adw.ApplicationWindow):
         self.pages.set_vexpand(True)
         box.append(self.pages)
         self.set_content(box)
-        self.pages.add(self.notice_page())
+        self.pages.add(self.notice_page() if self.package or self.problem else self.make_page())
         self.connect('close-request', self.closing)
 
     # ---- building blocks -------------------------------------------------------------------------------
@@ -105,6 +116,92 @@ class Window(Adw.ApplicationWindow):
         b.connect('clicked', lambda _: action())
         return b
 
+    # ---- 0: making the package -------------------------------------------------------------------------
+    @staticmethod
+    def can_make():
+        return (PACKAGE / '制作/additions.json').is_file()
+
+    def make_page(self, back=False):
+        w, self.image, self.firmware = WORDS['make'], None, None
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        box.append(label(w['title'], 'title-1'))
+        box.append(label(w['intro']))
+        self.plan = json.loads((PACKAGE / '制作/additions.json').read_text())
+        for name, look in (('image', self.look_image), ('wifi', self.look_firmware)):
+            group = Adw.PreferencesGroup(title=w[name]['title'], description=w[name]['text'])
+            row = Adw.ActionRow(title='还没有选', title_lines=0, subtitle_lines=0)
+            pick = Gtk.Button(label=w[name]['button'], valign=Gtk.Align.CENTER)
+            pick.connect('clicked', lambda _, name=name, row=row, look=look: self.pick(WORDS['make'][name]['title'], lambda path: look(path, row)))
+            row.add_suffix(pick)
+            group.add(row)
+            box.append(group)
+        group = Adw.PreferencesGroup()
+        self.no_uac = Adw.SwitchRow(title=w['uac']['title'], subtitle=w['uac']['text'], title_lines=0, subtitle_lines=0)
+        group.add(self.no_uac)
+        box.append(group)
+        box.append(label(w['room'], 'dim-label'))
+        self.go_make = self.button(w['start'], self.start_making, 'suggested-action')
+        self.go_make.set_sensitive(False)
+        return self.page(TITLE, 'make', box, self.go_make, back)
+
+    def pick(self, title, then):
+        d = Gtk.FileDialog(title=title)
+
+        def chosen(dialog, result):
+            try:
+                then(dialog.open_finish(result).get_path())
+            except GLib.Error:                                          # closed without choosing
+                pass
+        d.open(self, None, chosen)
+
+    def tell(self, row, title, text, ok):
+        row.set_title(GLib.markup_escape_text(title))
+        row.set_subtitle(GLib.markup_escape_text(text))
+        (row.remove_css_class if ok else row.add_css_class)('error')
+
+    def look_image(self, path, row):
+        self.image = None
+        try:
+            with open(path, 'rb') as f:
+                found = maker.choose(maker.images(f), self.plan['image'])
+            self.image = path
+            self.tell(row, Path(path).name, f"可以用：{found['name']}，{found['version']}", True)
+        except (maker.Stop, OSError) as e:
+            self.tell(row, Path(path).name, str(e) if isinstance(e, maker.Stop) else f'打不开：{e.strerror}', False)
+        self.go_make.set_sensitive(bool(self.image) and self.firmware is not False)
+
+    def look_firmware(self, path, row):
+        self.firmware = False                                           # chosen, but not good: then nothing is made without saying so
+        try:
+            path = Path(path) if path.endswith('.zip') else Path(path).parent
+            maker.firmware(path, self.plan['firmware'])
+            self.firmware = str(path)
+            self.tell(row, path.name, '可以用，做好以后有 WiFi', True)
+        except maker.Stop as e:
+            self.tell(row, Path(path).name, str(e), False)
+        self.go_make.set_sensitive(bool(self.image) and self.firmware is not False)
+
+    def start_making(self):
+        self.pages.push(self.progress_page(maker.STEPS, '正在制作系统包', '原来的映像不会被改动。'))
+        self.run([sys.executable, '-IB', str(HERE / 'maker.py'), '--package', str(PACKAGE), '--image', self.image, *(['--firmware', self.firmware] if self.firmware else []),
+                  *(['--no-uac'] if self.no_uac.get_active() else [])], self.made)
+
+    def made(self, error, done=None):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        if not error:
+            try:
+                self.package = writer.package(PACKAGE)
+            except writer.Stop as e:
+                error = str(e)
+        if error:
+            self.keep_log()
+            box.append(result('dialog-error-symbolic', '没有做成', error, 'error'))
+            button = self.button('回去重选', lambda: self.pages.pop_to_tag('make'), 'suggested-action')
+        else:
+            box.append(result('object-select-symbolic', WORDS['make']['done'], f"用了 {max(1, round(done['seconds'] / 60))} 分钟，" + ('有 WiFi。' if done['wlan'] else '没有 WiFi。') + '接下来可以写卡了。', 'success'))
+            button = self.button('继续', lambda: self.pages.replace([self.notice_page()]), 'suggested-action')
+        self.pages.push(self.page('结果', 'made', box, button, back=False))
+
     # ---- 1: what one has to know -----------------------------------------------------------------------
     def notice_page(self):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
@@ -120,7 +217,7 @@ class Window(Adw.ApplicationWindow):
         box.append(group)
         agree = Adw.PreferencesGroup(title='请逐条确认', description='三条都勾上才能继续')
         self.checks = []
-        for text in WORDS['agree']:
+        for text in (x['text'] for x in words_for(self.package, 'agree')):
             check = Gtk.CheckButton(valign=Gtk.Align.CENTER)
             row = Adw.ActionRow(title=text, title_lines=0, activatable_widget=check)
             row.add_prefix(check)
@@ -156,7 +253,8 @@ class Window(Adw.ApplicationWindow):
             if t['ready']:
                 b.connect('clicked', lambda _: self.pages.push(self.card_page()))
             box.append(b)
-        return self.page('选择位置', 'target', box)
+        again = self.button(WORDS['make']['again'], lambda: self.pages.push(self.make_page(True))) if self.package.get('format') == 3 and self.can_make() else None
+        return self.page('选择位置', 'target', box, again)
 
     # ---- 3: which card ---------------------------------------------------------------------------------
     def card_page(self):
@@ -280,50 +378,55 @@ class Window(Adw.ApplicationWindow):
 
     # ---- 5: writing ------------------------------------------------------------------------------------
     def start(self, c):
-        self.pages.push(self.progress_page())
+        self.pages.push(self.progress_page(writer.STEPS, '正在等您输入电脑密码', '写卡要用管理员权限。', hidden=() if self.split.get_active() else (5,)))
         what = ['--package', str(PACKAGE), '--disk', c['name'], '--diskseq', c['diskseq'], '--bytes', str(c['bytes']), '--c-gib', str(int(self.room.get_value())),
                 *(['--data'] if self.split.get_active() else []), '--owner-agreed']
         if self.demo:
             cmd = [sys.executable, '-B', str(self.demo_writer()), self.demo, *what]
         else:
             cmd = ['pkexec', '/usr/bin/systemd-inhibit', '--what=sleep:idle:shutdown', '--who=' + TITLE, '--why=正在写内存卡', '/usr/bin/python3', '-IB', str(HERE / 'writer.py'), *what]
-        self.log, self.result, self.begun = [f"{time.strftime('%F %T')} {c['model']} {c['bytes']}"], None, time.time()
+        self.run(cmd, self.finished, f"{c['model']} {c['bytes']}")
+
+    def run(self, cmd, then, about=''):
+        """A program of ours that tells in lines of JSON how far it is; then(error, done) in the end"""
+        self.log, self.result, self.then = [f"{time.strftime('%F %T')} {about}"], None, then
         try:
             self.process = Gio.Subprocess.new(cmd, Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_MERGE)
         except GLib.Error as e:
-            return self.finished(f'程序启动不了：{e.message}')
+            return then(f'程序启动不了：{e.message}')
         self.lines = Gio.DataInputStream.new(self.process.get_stdout_pipe())
         self.lines.read_line_async(GLib.PRIORITY_DEFAULT, None, self.line)
 
     def demo_writer(self):
         return Path(os.environ['MOCHA_FLASH_TESTS']) / 'fake_writer.py'
 
-    def progress_page(self):
+    def progress_page(self, steps_of, doing, hint, hidden=()):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
-        self.doing = label('正在等您输入电脑密码', 'title-1')
+        self.doing = label(doing, 'title-1')
         self.percent = Gtk.Label(label='', halign=Gtk.Align.CENTER)
         self.percent.add_css_class('percent')
         self.bar = Gtk.ProgressBar()
-        self.hint = label('写卡要用管理员权限。', 'dim-label')
+        self.hint = label(hint, 'dim-label')
         for w in (self.doing, self.percent, self.bar, self.hint):
             box.append(w)
         steps = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=13, margin_top=18, margin_bottom=18, margin_start=18, margin_end=18)
         self.steps = []
-        for text in writer.STEPS:
+        self.names, self.writes_card = steps_of, steps_of is writer.STEPS
+        for text in steps_of:
             row, icon = Gtk.Box(spacing=12), Gtk.Image(icon_name='content-loading-symbolic')
             row.append(icon)
             row.append(Gtk.Label(label=text))
             row.add_css_class('dim-label')
             steps.append(row)
             self.steps.append((row, icon))
-        if not self.split.get_active():
-            self.steps[5][0].set_visible(False)
+        for n in hidden:
+            self.steps[n][0].set_visible(False)
         frame = Gtk.Frame(child=steps)
         frame.add_css_class('card')
         box.append(frame)
         self.stop = self.button('停止', self.ask_stop)
         self.at = -1
-        return self.page('正在写卡', 'progress', box, self.stop, back=False)
+        return self.page('正在写卡' if self.writes_card else '正在制作', 'progress', box, self.stop, back=False)
 
     def line(self, stream, result):
         try:
@@ -350,9 +453,10 @@ class Window(Adw.ApplicationWindow):
                 icon.set_from_icon_name('object-select-symbolic' if i < n else 'go-next-symbolic' if i == n else 'content-loading-symbolic')
                 (row.remove_css_class if i <= n else row.add_css_class)('dim-label')
             self.at = n
-            self.doing.set_label(writer.STEPS[n])
-            self.hint.set_label('请不要拔卡，也不要关电脑。' if n else '还没有动卡。')
-        elif part == 1 and n:
+            self.doing.set_label(self.names[n])
+            if self.writes_card:
+                self.hint.set_label('请不要拔卡，也不要关电脑。' if n else '还没有动卡。')
+        elif part == 1 and n and self.writes_card:
             self.hint.set_label('正在收尾，可能要几分钟。请不要拔卡，也不要关电脑。')
         if part is None:
             self.percent.set_label('')
@@ -362,8 +466,8 @@ class Window(Adw.ApplicationWindow):
             self.bar.set_fraction(part)
 
     def ask_stop(self):
-        d = Adw.AlertDialog(heading='停止写卡？', body='卡会变成空的，以后可以重新写。平板不受影响。')
-        d.add_response('no', '继续写')
+        d = Adw.AlertDialog(heading='停止写卡？', body='卡会变成空的，以后可以重新写。平板不受影响。') if self.writes_card else Adw.AlertDialog(heading='停止制作？', body='做到一半的东西会删掉，以后可以重新做。')
+        d.add_response('no', '继续')
         d.add_response('yes', '停止')
         d.set_response_appearance('yes', Adw.ResponseAppearance.DESTRUCTIVE)
         d.set_close_response('no')
@@ -385,10 +489,10 @@ class Window(Adw.ApplicationWindow):
         code = process.get_exit_status() if process.get_if_exited() else -1
         self.process = None
         if self.result and 'done' in self.result:
-            return self.finished(None, self.result['done'])
+            return self.then(None, self.result['done'])
         if self.result:
-            return self.finished(self.result['error'])
-        self.finished('没有输入密码，或者密码不对。卡没有动。' if code in (126, 127) and self.at < 0 else f'写卡的程序中途停了（{code}）')
+            return self.then(self.result['error'])
+        self.then(f'制作的程序中途停了（{code}）' if not self.writes_card else '没有输入密码，或者密码不对。卡没有动。' if code in (126, 127) and self.at < 0 else f'写卡的程序中途停了（{code}）')
 
     # ---- 6: the end ------------------------------------------------------------------------------------
     def keep_log(self):
@@ -412,7 +516,7 @@ class Window(Adw.ApplicationWindow):
             minutes = max(1, round(done['seconds'] / 60))
             box.append(result('object-select-symbolic', '写好了', f"用了 {minutes} 分钟。{done['files']} 个文件和文件夹已经从卡上读回来，全部一致。", 'success'))
             todo = Adw.PreferencesGroup(title='接下来')
-            for n, (title, text) in enumerate(((x['title'], x['text']) for x in WORDS['next']), 1):
+            for n, (title, text) in enumerate(((x['title'], x['text']) for x in words_for(self.package, 'next')), 1):
                 row = Adw.ActionRow(title=title, subtitle=text, subtitle_lines=0, title_lines=0)
                 row.add_prefix(label(str(n), 'title-3', width_chars=2))
                 todo.add(row)

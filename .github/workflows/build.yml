@@ -22,16 +22,22 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends wimtools ntfs-3g exfatprogs dosfstools qemu-utils fuse3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1 xvfb adwaita-icon-theme fonts-noto-cjk
-      - name: 做一个很小的系统包
-        run: /usr/bin/python3 -B flash-tool/tests/mini.py "$PWD/mini"
+      - name: 做一个很小的系统包，和一个很小的假映像
+        run: |
+          /usr/bin/python3 -B flash-tool/tests/mini.py "$PWD/mini"
+          /usr/bin/python3 -B flash-tool/tests/mini.py --make "$PWD/mini-make"
       - name: 测试写卡程序（假卡）
         run: /usr/bin/python3 -B flash-tool/tests/check.py "$PWD/mini"
+      - name: 测试制作系统包（假映像）
+        run: /usr/bin/python3 -B flash-tool/tests/make.py "$PWD/mini-make"
       - name: 打包
         run: /usr/bin/python3 -B flash-tool/pack.py linux mocha-flash-tool-linux.zip
       - uses: actions/upload-artifact@v4
         with: { name: mocha-flash-tool-linux, path: mocha-flash-tool-linux.zip, if-no-files-found: error }
       - uses: actions/upload-artifact@v4
         with: { name: test-package, path: mini, if-no-files-found: error, retention-days: 1 }
+      - uses: actions/upload-artifact@v4
+        with: { name: test-make, path: mini-make, if-no-files-found: error, retention-days: 1 }
 
   windows-tool:
     name: 刷系统工具（Windows 版）
@@ -42,12 +48,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with: { name: test-package, path: mini }
+      - uses: actions/download-artifact@v4
+        with: { name: test-make, path: mini-make }
       - name: 编译
         shell: cmd
         run: call flash-tool\windows\build.cmd && call flash-tool\windows\build.cmd test
-      - name: 测试写卡（虚拟磁盘）和界面
+      - name: 测试制作、写卡（虚拟磁盘）和界面
         shell: pwsh
-        run: ./flash-tool/tests/windows.ps1 -Package mini -Pictures pictures
+        run: ./flash-tool/tests/windows.ps1 -Package mini -Tool mini-make -Pictures pictures
       - name: 打包
         run: python -B flash-tool/pack.py windows mocha-flash-tool-windows.zip
         env: { PYTHONUTF8: '1' }
