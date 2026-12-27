@@ -49,6 +49,7 @@ FIXED = {
     '系统/桌面和安装': ['windows-desktop', 'desktop', T + 'media'],
     '软件/设备管理软件': ['control-center'],
     '软件/刷系统工具（源码）': ['flash-tool'],
+    '软件/放到 GitHub（脚本和说明）': ['github'],
     '软件/x86 兼容层 x86run': ['x86run', '最早的试验=x86-run'],
     '测试/平板上跑的': [T + 'a32test-1', 'audio-wifi-check', 'cpu-gpu-check', '旧系统的现场记录=av-pe-r6'],
     '测试/虚拟机': ['native-pe-qemu', 'qemu_full_windows.py', 'qemu_smoke.py', 'qemu-arm.config', 'make_winprobe_disk.py'],
