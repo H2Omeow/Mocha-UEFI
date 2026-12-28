@@ -197,9 +197,8 @@ python3 github/ci/programs.py out
 
 <details>
 <summary><b>哪里能下载 Windows？</b></summary>
+    
 链接发到教程视频里让大家自己去下载
-
-工具能认出对的映像。选错了会直接说你选的是什么、要的是什么。别的版本不能用：驱动和设置是按这一版的文件做的。
 
 </details>
 
