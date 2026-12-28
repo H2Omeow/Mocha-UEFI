@@ -196,8 +196,7 @@ python3 github/ci/programs.py out
 ## 常见问题
 
 <details>
-<summary><b>哪里能下载 Windows？</b></summary>
-    
+<summary><b>哪里能下载 Windows？</b></summary>    
 链接发到教程视频里让大家自己去下载
 
 </details>
