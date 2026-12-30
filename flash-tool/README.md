@@ -20,7 +20,7 @@
 | `windows/Window.cs`、`style.xaml` | Windows 版的窗口（WPF），步骤和 Linux 版一样 |
 | `windows/build.cmd` | 用 Windows 自带的编译器编译，不用装任何东西 |
 | `pack.py` | 做公开下载用的压缩包，只有工具，没有系统包 |
-| `build.py` | 做系统包：`system`、`package`、`verify` |
+| `build.py` | 做系统包：`system`、`package`、`verify`；只换启动固件：`firmware` |
 | `app/maker.py`、`windows/Make.cs` | 用使用者自己的映像做系统包，两个版本做出来的一样 |
 | `additions.py` | 做出公开的“制作”文件夹：`make`、`check` |
 | `wim.py`、`recipe.py` | `additions.py` 用的：读写映像里的文件清单；把一个文件拆成“从哪里抄哪一段” |
@@ -66,6 +66,12 @@ python3 -B flash-tool/build.py package
 ```
 
 TF 卡驱动坏了整个系统就开不了机，所以新驱动等机主在平板上试过再放。TF 卡和 WiFi 的蓝屏修复（`sd-once-1`、`wifi-once`）2026-12-27 22:05 写进机主的卡，机主 22:27 报告“一切正常”，之后放进了第二次做的包。
+
+**启动固件**：2026-12-30 换成 `../triad-r7/touch-any-1/`（`775b0daf…`），原来是 `../triad-r7/wifi-desk4/`（`d12bf10d…`）。两处不同：三种触摸芯片都会认，认不出也照样启动；只有启动 Windows 时才显示 Windows LOGO，固件里也不再存微软的图片。机主的平板上临时启动过一次，桌面和触摸正常【真机】。系统、驱动和工具没有换。
+
+```bash
+python3 -B flash-tool/build.py firmware
+```
 
 ## 3. 写卡时怎么防出错
 

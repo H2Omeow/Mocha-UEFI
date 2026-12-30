@@ -28,7 +28,7 @@
 | :-: | --- | --- |
 | ✅ | 处理器和内存 | 四个核心都能用，1.02 GHz；内存 1.94 GB |
 | ✅ | 屏幕 | 1536 × 2048，可以换分辨率 |
-| ✅ | 触摸和按键 | 触摸屏、音量键、电源键、三个触摸键和它们的背光 |
+| ✅ | 触摸和按键 | 触摸屏、音量键、电源键、三个触摸键和它们的背光。真机上只试过 Atmel 1664T，[别的触摸芯片](#常见问题)还没试过 |
 | ✅ | 声音 | 左右喇叭都响 |
 | ✅ | 电量 | Windows 里能看到 |
 | ✅ | 内存卡 | 系统就装在上面 |
@@ -188,7 +188,7 @@ python3 github/ci/programs.py out
 | --- | --- |
 | 处理器 | NVIDIA Tegra K1（T124），四核 Cortex-A15 |
 | 显卡 | GK20A（Kepler） |
-| 触摸 | Atmel maXTouch 1664T |
+| 触摸 | Atmel maXTouch 1664T；有的平板是 1066T 或 Synaptics S7040 |
 | 无线 | Broadcom BCM4354（SDIO） |
 | 声音 | RT5671，两个 TFA9890 功放 |
 | 电源、充电、电量 | TPS65913、BQ24192、BQ27520 |
@@ -206,6 +206,17 @@ python3 github/ci/programs.py out
 
 不能直接用。引脚、供电、芯片接法都是照小米平板 1 写的，在别的设备上运行可能损坏硬件。
 同样用 Tegra K1 的设备可以参考其中的驱动源码。
+
+</details>
+
+<details>
+<summary><b>启动时说没认出触摸芯片，或者停在 <code>stage=14</code>？</b></summary>
+
+小米平板 1 有三种触摸芯片：Atmel 1664T、Atmel 1066T、Synaptics S7040。以前的固件认不出芯片就停在 `stage=14`，什么系统都不启动。
+
+2026 年 12 月 30 日的固件（[flash-tool/made/boot.img](flash-tool/made/boot.img)）三种都会认，认不出也照样启动，只是没有触摸。真机上只试过 1664T，另外两种只在电脑上模拟过。
+
+没认出来时，屏幕上会有几行 `MTCH` 开头的字，停 8 秒。请把这几行拍下来，发到 Issues。这时触摸屏和三个触摸键都不能用；工具做出来的系统里还没有 USB 驱动，接鼠标也用不了。
 
 </details>
 

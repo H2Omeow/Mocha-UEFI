@@ -28,7 +28,7 @@ As of 28 December 2026. ✅ and 🚧 were seen on the real tablet.
 | :-: | --- | --- |
 | ✅ | CPU and memory | All four cores at 1.02 GHz; 1.94 GB of memory |
 | ✅ | Screen | 1536 × 2048, resolution can be changed |
-| ✅ | Touch and buttons | Touch screen, volume, power, the three touch keys and their lights |
+| ✅ | Touch and buttons | Touch screen, volume, power, the three touch keys and their lights. Only tried with the Atmel 1664T; some tablets have an Atmel 1066T or a Synaptics S7040. The firmware looks for all three and starts without touch if it finds none |
 | ✅ | Sound | Both speakers |
 | ✅ | Battery level | Shown by Windows |
 | ✅ | Memory card | Windows runs from it |

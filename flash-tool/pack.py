@@ -3,7 +3,7 @@
 
   pack.py linux|windows FILE.zip      (windows needs windows/flash.exe)
 
-made/ has what cannot be built on another computer: additions.json and ours.bin.gz (additions.py), and the boot firmware (../triad-r7/wifi-desk4)."""
+made/ has what cannot be built on another computer: additions.json and ours.bin.gz (additions.py), and the boot firmware (../triad-r7/touch-any-1)."""
 import gzip
 import hashlib
 import json
@@ -15,8 +15,8 @@ HERE = Path(__file__).resolve().parent
 MADE = HERE / 'made'
 OUT = HERE.parent / 'build'
 SOURCES = {'additions.json': OUT / 'flash-tool/additions/additions.json', 'ours.bin.gz': OUT / 'flash-tool/additions/ours.bin.gz',      # where they are in the project
-           'boot.img': OUT / 'windows-triad-r7/tf-ap-desk4-wifi-1/mocha-tf-ap-desk4-wifi-1.img'}
-BOOT = 'd12bf10d7f2e3181216768f7f9163bb0c82f4ce3bebf16dbc636d7b564bf94d1'
+           'boot.img': OUT / 'windows-triad-r7/tf-ap-desk4-touch-any-1/mocha-tf-ap-desk4-touch-any-1.img'}
+BOOT = '775b0daf3f6bf519739a1058300359e72edcd1a36239b1e7575b51d8d56a89f1'
 TOP = '小米平板1刷系统工具'
 READ_ME = """小米平板 1 刷系统工具
 ====================
@@ -41,6 +41,8 @@ READ_ME = """小米平板 1 刷系统工具
 要知道的
   * 用这个工具做出来的系统，还没有在平板上开过机。各个驱动在平板上都用过，可是从原版映像开始的这一整套还没有。请用一张空卡试。
   * 只能刷到内存卡。刷到平板的内部存储暂时不支持。
+  * 小米平板 1 有三种触摸芯片。启动固件三种都会认，但真机上只试过 Atmel 1664T。没认出来的话，屏幕上会有几行 MTCH 开头的字，
+    停 8 秒，再没有触摸地启动。请拍下那几行，发到项目网页的 Issues。这套系统里还没有 USB 驱动，接鼠标也用不了。
   * 启动固件会把处理器定在 1.02 GHz，没有过热保护。平板发烫就关机。
   * 做好的“系统”文件夹里有微软的文件，请只给自己用，不要发到网上。
   * 这是半成品，后果自负。
@@ -77,7 +79,7 @@ def main():
         files['LICENSE.txt'] = (licence.read_bytes(), 0o644)
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for n, (data, mode) in files.items():
-            i = zipfile.ZipInfo(f'{TOP}/{n}', (2026, 12, 28, 0, 0, 0))
+            i = zipfile.ZipInfo(f'{TOP}/{n}', (2026, 12, 30, 0, 0, 0))
             i.external_attr, i.compress_type, i.create_system = (0o100000 | mode) << 16, zipfile.ZIP_DEFLATED, 3
             z.writestr(i, data)
     print(out, out.stat().st_size, *files)
