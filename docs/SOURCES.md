@@ -21,6 +21,11 @@
 固件是一步步改出来的，每一步一个目录。说明见 [R7-DESK4.md](<../R7-DESK4.md>)。
 之后加了无线（[wifi-desk4](<../triad-r7/wifi-desk4>)）和启动菜单（[boot-menu](<../triad-r7/boot-menu>)、[boot-merge-6](<../triad-r7/boot-merge-6>)）。
 
+刷系统工具里的启动固件（[flash-tool/made/boot.img](<../flash-tool/made/boot.img>)）在 wifi-desk4 之后又改了两步：
+
+1. [boot-logo-2](<../triad-r7/boot-logo-2>)：只有启动 Windows 时才显示 Windows LOGO。
+2. [touch-any-1](<../triad-r7/touch-any-1>)：三种触摸芯片都会认，认不出也照样启动。
+
 ## 没有公开的
 
 - 微软的文件：Windows、驱动开发包、调试符号。

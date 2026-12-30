@@ -4,6 +4,7 @@
   build.py system    the clean Windows image of 2026-11-29 + drivers, Chinese, registry, programs -> build/flash-tool/{windows.wim, esp.img.gz, …}
   build.py place     only the last step of "system", if there was no room
   build.py package   that, the tool, the firmware and the signed drivers -> 刷机包/
+  build.py firmware  only a new boot firmware for 刷机包/; the system, the drivers and the tool in it stay
   build.py verify    every file of 刷机包/ against its list, and the list against the sources
 
 The image was never used by anybody: no account, no WLAN password, no files of the owner. Nothing is taken from the owner's card.
@@ -522,7 +523,7 @@ def put_tools(folder):
 
 
 WINDOWS_TOOL = OUT / '刷系统.exe'                                          # built and tested by GitHub from windows/, taken from the release
-WIFI_FIRMWARE = BUILD / 'tf-ap-desk4-wifi-1/mocha-tf-ap-desk4-wifi-1.img'
+WIFI_FIRMWARE = ROOT / 'build' / 'windows-triad-r7/tf-ap-desk4-touch-any-1/mocha-tf-ap-desk4-touch-any-1.img'          # the one that pack.py names
 READ_ME = """小米平板 1 刷机包
 ==================
 
@@ -537,7 +538,7 @@ READ_ME = """小米平板 1 刷机包
   程序          Linux 版工具本身
   系统          整套 Windows：已经装好下面的驱动、中文界面和软件
   驱动          每个驱动单独一份，要单独换的时候用；平时用不到
-  平板固件      带无线的启动固件，从电脑临时启动平板时用
+  平板固件      带无线的启动固件，从电脑临时启动平板时用。三种触摸芯片都会认，真机上只试过 Atmel 1664T
   清单.txt      每样东西是哪一版、能不能用
 
 要知道的
@@ -612,6 +613,22 @@ def tool():
     changed()
 
 
+def firmware():
+    """A new boot firmware for 刷机包; everything else in it stays."""
+    need(subprocess.run(['pgrep', '-f', '刷系统.py|writer.py'], capture_output=True).returncode, 'the tool is open; close it first')
+    want = re.search(r"^BOOT = '([0-9a-f]{64})'$", (HERE / 'pack.py').read_text(), re.M)[1]
+    need(sha_file(WIFI_FIRMWARE) == want, 'the firmware is not the one that pack.py names')
+    receipt, there = json.loads((HERE / 'receipt.json').read_text()), PACKAGE / '平板固件/带无线-从电脑临时启动.img'
+    need(sha_file(there) in (receipt['files'][there.relative_to(PACKAGE).as_posix()], want), 'the firmware in 刷机包 is not that of the receipt')
+    new = there.with_suffix('.new')
+    shutil.copyfile(WIFI_FIRMWARE, new)
+    os.replace(new, there)
+    (PACKAGE / '先看这里.txt').write_text(READ_ME)
+    receipt['files'].update({p.relative_to(PACKAGE).as_posix(): sha_file(p) for p in (there, PACKAGE / '先看这里.txt')})
+    (HERE / 'receipt.json').write_text(json.dumps(receipt, indent=1, ensure_ascii=False) + '\n')
+    changed()
+
+
 def changed():
     """The tool or what is published has changed, 刷机包 has not: only that part of the receipt is new."""
     receipt, made = json.loads((HERE / 'receipt.json').read_text()), OUT / 'additions'
@@ -634,5 +651,5 @@ def verify():
 
 if __name__ == '__main__':
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    cli.add_argument('what', choices=('system', 'place', 'package', 'tool', 'changed', 'verify'))
+    cli.add_argument('what', choices=('system', 'place', 'package', 'firmware', 'tool', 'changed', 'verify'))
     globals()[cli.parse_args().what]()
