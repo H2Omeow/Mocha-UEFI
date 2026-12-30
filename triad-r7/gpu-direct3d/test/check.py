@@ -28,7 +28,7 @@ PENDING, BAD, GONE = 0x103, 0xc000000d, 0xc00002b6
 
 class World(Arm):
     def __init__(self, layout, arguments='', environment=None, ini=None, windows='C:\\Windows', program='C:\\Test\\mochad3d.exe',
-                 features=1):
+                 features=1, old=b''):
         super().__init__()
         self.layout = layout
         self.gpu = Gpu(self, build.MESA / 'src/nouveau/headers/nvidia/classes')
@@ -40,6 +40,7 @@ class World(Arm):
         self.va = 1 << 20
         self.environment = {'MOCHA_FEW': '1', **(environment or {})}
         self.program, self.windows, self.arguments, self.ini = program, windows, arguments, ini
+        self.old = self.before = old                                          # a log that is there already
         self.files, self.next_file = {}, 0x100
         self.text_out = ''
         self.last_error = 0
@@ -57,6 +58,7 @@ class World(Arm):
         self.gone = None                                            # the device that Windows took away
         self.features = features                                    # of the kernel driver: 1 copies to windows by itself, version 1 has none
         self.pictures = []                                          # private data of all that others may open
+        self.primaries, self.seen = {}, []                       # for the screen: where the GPU finds them; the draws that have to do with them
 
     # ---------------------------------------------------------------- structures
     def field(self, kind, at, name, size=4):
@@ -163,6 +165,9 @@ class World(Arm):
         if n < 40 or self.field('MOCHA_GPU_ALLOCATION', d, 'magic') != 0x4c47504d or self.field('MOCHA_GPU_ALLOCATION', d, 'abi') != 1 \
                 or not size or size > 1 << 30 or size & 4095:
             raise Fault(f'the kernel driver refuses this allocation: {self.read(d, min(n, 60)).hex()}')
+        primary, flags = self.field(one, a, 'Flags'), self.field('MOCHA_GPU_ALLOCATION', d, 'flags')
+        if primary not in (0, 1) or primary and (self.field(one, a, 'VidPnSourceId') or not self.features & 2) or primary != flags >> 1:
+            raise Fault(f'a picture for the screen: {primary}, flags {flags}')
         if n > 40:
             self.pictures.append(self.read(d, n))
         if self.free_memory.get(size):
@@ -173,7 +178,7 @@ class World(Arm):
                 raise Fault('no more memory for the GPU')
             self.uc.mem_map(host, size, UC_PROT_READ | UC_PROT_WRITE)
         self.write(host, b'\xa5' * min(size, 1 << 20))              # what was there before is no zero
-        self.put(one, a, 'hAllocation', self.new('allocation', size=size, host=host, private=self.read(d, n), resident=0, va=0, locked=0))
+        self.put(one, a, 'hAllocation', self.new('allocation', size=size, host=host, private=self.read(d, n), resident=0, va=0, locked=0, flags=flags))
 
     def w_D3DKMTDestroyAllocation2(self):
         p, k = self.arg(0), 'D3DKMT_DESTROYALLOCATION2'
@@ -223,6 +228,8 @@ class World(Arm):
         kind = self.field(k, p, 'DriverProtection', 8) >> 32
         self.gpu.map(va, size, o['host'], kind, h)
         o['va'] = va
+        if o['flags'] & 2:
+            self.primaries[h] = va
         self.put(k, p, 'VirtualAddress', va, 8)
         self.put(k, p, 'PagingFenceValue', self.paging(self.field(k, p, 'hPagingQueue')), 8)
         return PENDING
@@ -244,6 +251,8 @@ class World(Arm):
         if self.counted('Lock2'):
             return 0xc0000017
         o = self.object(self.field(k, p, 'hAllocation'), 'allocation')
+        if not o['flags'] & 1:
+            raise Fault('the processor cannot read this memory')
         o['locked'] += 1
         self.put(k, p, 'pData', o['host'])
 
@@ -287,6 +296,22 @@ class World(Arm):
             self.gone, self.passing = True, self.quiet
             return 0
         self.gpu.run(self.field(k, p, 'Commands', 8), self.field(k, p, 'CommandLength'))
+
+    def drawn(self, r):
+        """At every draw: is it into a picture for the screen, and does the pixel shader read one? By their addresses."""
+        if not self.primaries:
+            return
+        names = {va: i for i, va in enumerate(self.primaries.values())}
+        table, limit = r[0x1574] << 32 | r[0x1578], r[0x157c]
+        a = self.gpu.handle_at                                      # where the first picture of the pixel shader is named
+        i = self.u32(self.gpu.at(a, 4, 'the name of a picture')) & 0xfffff if a else limit + 1
+        read = None
+        if i <= limit:
+            low, high = struct.unpack('<2I', self.read(self.gpu.at(table + 32 * i + 4, 8, 'the table of pictures'), 8))
+            read = names.get((high & 0xff) << 32 | low)
+        into = names.get(r[0x800] << 32 | r[0x804])
+        if (into, read) != (None, None):
+            self.seen.append((into, read))
 
     def w_D3DKMTSignalSynchronizationObjectFromGpu(self):
         p, k = self.arg(0), 'D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU'
@@ -359,7 +384,11 @@ class World(Arm):
             self.last_error = 2
             return 0xffffffff
         self.next_file += 4
-        self.files[self.next_file] = [name, self.ini if name.lower().endswith('mochaum.ini') else b'', 0]
+        kept = self.old if name.lower().endswith('.log') and self.arg(4) == 4 else b''             # opened always, or made anew
+        if self.arg(4) == 2 and name.lower().endswith('.log'):
+            self.old = b''
+            self.files = {h: f for h, f in self.files.items() if f[0] != name}
+        self.files[self.next_file] = [name, self.ini if name.lower().endswith('mochaum.ini') else kept, 0]
         return self.next_file
 
     def w_ReadFile(self):
@@ -383,6 +412,7 @@ class World(Arm):
         return 1
 
     def w_CloseHandle(self): return 1
+    def w_GetFileSize(self): return len(self.files[self.arg(0)][1])
     def w_FlushFileBuffers(self): return 1
     def w_GetStdHandle(self): return 7
     def w_GetLastError(self): return self.last_error
@@ -448,6 +478,7 @@ class World(Arm):
     def w_SwitchToThread(self): return 0
     def w_SetThreadExecutionState(self): return 1
     def w_GetCurrentThreadId(self): return 1234
+    def w_GetCurrentProcessId(self): return 4711
     def w_GetCurrentThread(self): return 0xfffffffe
     def w_GetCurrentProcess(self): return 0xffffffff
     def w_GetCurrentProcessorNumber(self): return 0
@@ -543,20 +574,56 @@ NEEDS_GPU = {'a triangle', 'colours that run over it', 'a shader with a loop, br
              'a triangle from nothing but the numbers of its corners', 'numbers and data of the corners together',
              'which triangle it is', 'which side of it is seen', 'which triangle it is and which side of it is seen', 'four dots drawn large',
              'the same, smooth', '24000 different dots, one to one', 'the nearer one stays in front', 'without depth the later one does', 'half through',
-             'one rectangle in four places', 'and how many dots it drew', 'many small ones'}
-ALL = NEEDS_GPU | {'open', 'shaders and states are made', 'a picture to draw on', 'clear it', 'a picture to draw with', 'a depth buffer',
-                   'a picture for a window', 'the GPU says when it is done', 'a picture of the size of the screen', 'a cube, many times', 'the device is alive at the end'}
-OTHER = 'C:\\Test\\other.exe'
+             'one rectangle in four places', 'and how many dots it drew', 'many small ones', 'only inside the shape in the stencil', 'the stencil can be cleared',
+             'only inside a frame'}
+ALL = NEEDS_GPU | {'open', 'shaders and states are made', 'a picture to draw on', 'clear it', 'a picture to draw with', 'a depth buffer', 'a shape that writes no colour',
+                   'a picture for a window', 'pictures for a turned screen', 'the GPU says when it is done', 'a picture of the size of the screen', 'a cube, many times', 'the device is alive at the end'}
+# Direct3D 10.1: the scenes of before without the last one, and new ones
+NEWER_GPU = {'four neighbours at once', 'which size of a picture fits', 'how many samples there are and where they lie', 'the same with two', 'soft edges with two', 'edges between the samples', 'soft edges',
+             'only some samples are written', 'the shader says which ones', 'the nearer one stays in front in every sample', 'the shader runs for each sample',
+             'a value at the place of each sample', 'a value at a place that is covered', 'all their sides', 'two targets, one half through and one not',
+             'corners with more than sixteen registers', 'and it can be drawn with'}
+NEWER = ALL - {'a picture of the size of the screen', 'a cube, many times', 'many small ones'} | NEWER_GPU | {
+    'this is Direct3D 10.1', 'shaders and states for it are made', 'a picture with four samples for each dot', 'a picture with two samples for each dot', 'four samples become one', 'two samples become one',
+    'a depth buffer with four samples', 'four samples for the usual formats', 'two samples for the usual formats', 'two cubes in one picture', 'a compressed picture',
+    'numbers become a compressed picture and numbers again'}
+# the draws with several samples: samples of a dot, how often the shader runs for a dot, smooth edges, which samples may be written
+FOUR = {(2, 1, 1, 0xffff): 1, (4, 1, 1, 0xffff): 5, (4, 1, 1, 5): 1, (4, 4, 1, 0xffff): 2}
+OTHER, DWM, OF_WINDOWS = 'C:\\Test\\other.exe', 'C:\\Windows\\System32\\dwm.exe', 'C:\\Windows\\System32\\notepad.exe'
+# who gets 10.1: every program outside the Windows folder, if mochaum.ini does not take it away
+NEWER_NOT, NEWER_ALL_THE_SAME = (b'=mochad3d.exe', b'=Other.exe', b'=*'), (b'+Other.exe', b'+notepad.exe')
 # name, how it is started, which call of the kernel fails, what must come out: all: every test, open: no more than the first one, end: whatever the
-# tests say, it comes to its end, says that something is wrong and leaves nothing behind; stop: the same, and the tests behind it are done, too
+# tests say, it comes to its end, says that something is wrong and leaves nothing behind; stop: the same, and the tests behind it are done, too;
+# screen: as all, with the pictures for the screen; again: those are right once there is a new device
 SCENES = [
     ('as usual', {}, {}, 'all'),
     ('as usual, with a log', {'ini': b'log\r\n'}, {}, 'all'),
     ('with version 1 of the kernel driver, which copies nothing', {'features': 0}, {}, 'all'),
     ('a program that is on the list', {'program': OTHER, 'ini': b'first.exe\r\nOther.EXE\r\n'}, {}, 'all'),
     ('a program that is not on the list', {'program': OTHER}, {}, 'open'),
-    ('the program that draws the desktop', {'program': 'C:\\Windows\\System32\\dwm.exe', 'ini': b'*\r\ndwm.exe\r\n'}, {}, 'open'),
+    ('the program that draws the desktop', {'program': DWM, 'ini': b'*\r\ndwm.exe\r\n'}, {}, 'open'),
+    ('the same, when the screen belongs to the GPU', {'program': DWM, 'features': 3, 'arguments': 'direct screen desktop', 'ini': b'log\r\n', 'old': b'from the time before\r\n'}, {}, 'screen'),
+    ('and with a log that is too long already', {'program': DWM, 'features': 3, 'arguments': 'direct screen desktop alone', 'ini': b'log\r\n', 'old': b'x' * (4 << 20) + b'y'}, {}, 'screen'),
+    ('another program then, without a list', {'program': OTHER, 'features': 3, 'arguments': 'direct screen alone'}, {}, 'screen'),
+    ('a program of Windows then', {'program': 'C:\\Windows\\System32\\notepad.exe', 'features': 3, 'ini': b'other.exe\r\n'}, {}, 'all'),
+    ('one that is kept away from it', {'program': DWM, 'features': 3, 'ini': b'log\r\n-notepad.exe\r\n-DWM.exe\r\n'}, {}, 'open'),
+    ('pictures for the screen, which does not belong to the GPU', {'arguments': 'direct screen alone'}, {}, 'screen'),
+    ('the GPU stops while the desktop is drawn', {'program': DWM, 'features': 3, 'arguments': 'direct screen desktop alone'}, {'stops': (12,)}, 'again'),
     ('* does not mean the programs of Windows', {'program': 'C:\\Windows\\System32\\notepad.exe', 'ini': b'*\r\n'}, {}, 'open'),
+    ('Direct3D 10.1', {'arguments': 'newer'}, {}, 'newer'),
+    ('10.1 for a program that is on the list', {'program': OTHER, 'ini': b'other.exe\r\n', 'arguments': 'newer'}, {}, 'newer'),
+    ('10.1 for any program, when the screen belongs to the GPU', {'program': OTHER, 'features': 3, 'arguments': 'newer'}, {}, 'newer'),
+    ('10.1 for a program of Windows', {'program': OF_WINDOWS, 'features': 3, 'arguments': 'newer'}, {}, 'open'),
+    ('10.1 for a program of Windows that mochaum.ini names', {'program': OF_WINDOWS, 'features': 3, 'ini': b'=*\r\n+notepad.exe\r\n', 'arguments': 'newer'}, {}, 'newer'),
+    ('10.1 for the desktop, without a list', {'program': DWM, 'features': 3, 'arguments': 'newer'}, {}, 'open'),
+    ('10.1 for one that lies in a folder which begins like that of Windows', {'program': 'C:\\Windows.old\\other.exe', 'features': 3, 'arguments': 'newer'}, {}, 'newer'),
+    ('10.1 for one that mochaum.ini names, when the screen belongs to the GPU', {'program': OTHER, 'features': 3, 'ini': b'+Other.exe\r\n', 'arguments': 'newer'}, {}, 'newer'),
+    ('10.1 for the desktop, which +* does not mean', {'program': DWM, 'features': 3, 'ini': b'log\r\n+*\r\n', 'arguments': 'newer'}, {}, 'open'),
+    ('10.1 for one that has lost it', {'ini': b'=mochad3d.exe\r\n', 'arguments': 'newer'}, {}, 'open'),
+    ('10.1 when all have lost it', {'program': OTHER, 'features': 3, 'ini': b'log\r\n=*\r\n', 'arguments': 'newer'}, {}, 'open'),
+    ('all have lost it, and 10.0 is as before', {'program': OTHER, 'features': 3, 'ini': b'=*\r\n'}, {}, 'all'),
+    ('all have lost it but one', {'program': OTHER, 'features': 3, 'ini': b'=*\r\n+Other.exe\r\n', 'arguments': 'newer'}, {}, 'newer'),
+    ('the GPU stops in 10.1', {'arguments': 'newer'}, {'stops': (30,)}, 'newer stop'),
     *((f'{call} fails the {n}. time', {}, {call: n}, 'end') for call, n in (
         ('CreatePagingQueue', 1), ('CreateContextVirtual', 1), ('CreateSynchronizationObject2', 1), ('CreateAllocation2', 1), ('CreateAllocation2', 3),
         ('CreateAllocation2', 9), ('CreateAllocation2', 20), ('CreateAllocation2', 40), ('MakeResident', 2), ('MakeResident', 12), ('MapGpuVirtualAddress', 2), ('MapGpuVirtualAddress', 15), ('Lock2', 1), ('Lock2', 8),
@@ -591,27 +658,64 @@ def judge(w, want):
         bad.append(f'words that the chip does not know: {({f"{c:x}:{m:x}": n for (c, m), n in g.unknown.items()})}')
     if w.left():
         bad.append(f'left behind: {w.left()}')
-    if want == 'all':
-        if set(tests) != ALL:
-            bad.append(f'tests missing or new: {sorted(set(tests) ^ ALL)}')
-        if not_ok - NEEDS_GPU:
-            bad.append(f'wrong: {sorted(not_ok - NEEDS_GPU)}')
-        if not g.draws or not g.submissions:
+    # Direct3D 10.1 is for programs outside the Windows folder and for whom mochaum.ini names: least of all for the desktop
+    ini = w.ini or b''
+    newer = any(x in ini for x in NEWER_ALL_THE_SAME) or not w.program.startswith('C:\\Windows\\') and not any(x in ini for x in NEWER_NOT)
+    said = {l.strip() for l in w.text_out.splitlines() if l.startswith('  it offers')}
+    if said - {OFFERS[newer]} or (not said and tests.get('open') == 'OK '):
+        bad.append(f'the versions that Windows is told: {said}')
+    if want in ('all', 'screen', 'newer'):
+        alone = 'alone' in w.arguments
+        names = NEWER if want == 'newer' else ({'open', 'shaders and states are made', 'the device is alive at the end'} if alone else ALL) | \
+            ({'pictures for the screen'} if 'screen' in w.arguments else set())
+        if set(tests) != names:
+            bad.append(f'tests missing or new: {sorted(set(tests) ^ names)}')
+        if not_ok - NEEDS_GPU - NEWER_GPU:
+            bad.append(f'wrong: {sorted(not_ok - NEEDS_GPU - NEWER_GPU)}')
+        four = {k: n for k, n in g.samples.items() if k[:3] != (1, 1, 0) or k[3] != 0xffff}
+        if four != (FOUR if want == 'newer' else {}):
+            bad.append(f'draws with several samples: {four}')
+        if not g.draws and w.features & 2 or not g.submissions:
             bad.append('nothing was drawn')
-        if len(w.pictures) != 1 or picture(w.pictures[0]):
-            bad.append(f'{len(w.pictures)} pictures for others; ' + '; '.join(filter(None, map(picture, w.pictures))))
-    elif want == 'stop':
-        ends = {'the device is alive at the end', 'open again', 'many small ones', 'a cube, many times'}
+        shown = [p for p in w.pictures if struct.unpack_from('<I', p, 16)[0] == 2]
+        wrong = [picture(p) for p in w.pictures if struct.unpack_from('<2I', p, 20)[0] != 113]          # one is in a format for no screen
+        pictures = 4 + ('desktop' in w.arguments) if want == 'screen' and w.features & 2 else 0
+        if len(shown) != pictures or any(wrong) or len(w.pictures) < 1 + len(shown):
+            bad.append(f'{len(w.pictures)} pictures for others, {len(shown)} for the screen; ' + '; '.join(filter(None, wrong)))
+        if pictures:                                                # see screen() in direct.c; one that lies as a turned screen does comes before, and one more of the desktop
+            wanted = [(None, 0), (None, 1), (1, None), (2, None), (None, 2), (None, 0), (0, None), (1, None), (None, 1), (None, 2), (2, None), (0, None)]
+            seen = [tuple(None if x is None else x - (pictures - 3) for x in p) for p in w.seen]
+            if seen != wanted:
+                bad.append(f'pictures for the screen (drawn into, read): {seen}')
+        logs = [n for n, *_ in w.files.values() if n.endswith('.log')]
+        if w.ini and b'log' in w.ini and logs != [f'C:\\Temp\\\\mochaum-{w.program.split(chr(92))[-1]}{"-4711" if w.program == DWM else ""}.log']:
+            bad.append(f'the log is {logs}')
+        if w.program == DWM and w.ini and b'log' in w.ini:       # what was there before stays, unless it is too much
+            log = next(d for n, d, _ in w.files.values() if n.endswith('.log'))
+            before = w.before if len(w.before) <= 4 << 20 else b''
+            if not log.startswith(before) or b'===== the driver is loaded' not in log[len(before):len(before) + 80] or log.count(b'=====') != 1:
+                bad.append(f'the log begins with {log[:80]}')
+    elif want in ('stop', 'newer stop'):
+        ends = {'the device is alive at the end', 'open again'} | ({'numbers become a compressed picture and numbers again'} if 'newer' in want else {'many small ones', 'a cube, many times'})
         if 'the GPU stopped here' not in w.text_out or 'in 4: 00200000 a2971614 00000000 00000010' not in w.text_out:
             bad.append('nobody says that the GPU stopped')
         if not ends <= set(tests) or tests['the device is alive at the end'] != 'OK ' or tests['open again'] != 'OK ':
             bad.append(f'the rest was not tried: {tests}')
+    elif want == 'again':
+        if 'the GPU stopped here' not in w.text_out or 'NOT driver alone: pictures for the screen' not in w.text_out:
+            bad.append('nobody says that the GPU stopped')
+        if not {'open again', 'pictures for the screen'} <= set(tests) or not_ok:
+            bad.append(f'a new device does not work: {tests}')
     elif want == 'open':
         if tests != {'open': 'NOT'} or g.submissions:
             bad.append(f'it was let in: {tests}, {g.submissions} submissions')
     elif not not_ok or not w.over:
         bad.append(f'nobody notices it; exit {w.over}')
     return bad
+
+
+OFFERS = 'it offers 3 versions, the highest 000a0009, levels 1', 'it offers 6 versions, the highest 000a000a, levels 3'
+PROGRAMS = 'the shaders, worked out dot by dot', 'the same for Direct3D 10.1, with the new ones'
 
 
 def play(job):
@@ -635,7 +739,12 @@ def play(job):
 
 def shaders(job):
     import programs
-    return 'the shaders, worked out dot by dot', [f'{n}: {what}' for n, what in programs.look(programs.collect(*job)) if what], '', ''
+    import shaders as ours
+    *where, newer = job
+    have = programs.collect(*where, newer)
+    wrong = programs.look(have) + (programs.look_newer(have) if newer else [])
+    wrong.append(('shaders.h', None if ours.text() == (HERE / 'shaders.h').read_text() else 'is not what shaders.py makes'))
+    return PROGRAMS[newer], [f'{n}: {what}' for n, what in wrong if what], '', ''
 
 
 def main():
@@ -652,7 +761,7 @@ def main():
         layout = layouts.read(Path(t))
     with ProcessPoolExecutor(a.workers) as pool:
         jobs = [pool.submit(play, (folder, layout, i, bool(a.only))) for i in a.only or range(len(SCENES))]
-        jobs += [] if a.only else [pool.submit(shaders, (folder, layout))]
+        jobs += [] if a.only else [pool.submit(shaders, (folder, layout, newer)) for newer in (False, True)]
         for i, job in enumerate(jobs):
             name, bad, note, text = job.result()
             wrong += bool(bad)
@@ -668,7 +777,7 @@ def main():
             print('the receipt is about other files; checks.json is not written')
             return 1
         (HERE.parent / 'checks.json').write_text(json.dumps(dict(
-            label='离线', files=files, parts=[n for n, *_ in SCENES] + ['the shaders, worked out dot by dot'], wrong=0, needs_the_real_gpu=sorted(NEEDS_GPU),
+            label='离线', files=files, parts=[n for n, *_ in SCENES] + list(PROGRAMS), wrong=0, needs_the_real_gpu=sorted(NEEDS_GPU | NEWER_GPU),
             not_shown='no picture is drawn here: whether the chip does what the commands say, and the way through Windows\' own Direct3D, only the tablet can show',
             scripts_sha256={f.name: sha(f) for f in sorted(HERE.glob('*.py'))}), indent=1, ensure_ascii=False) + '\n')
         print('checks.json written')

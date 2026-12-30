@@ -1,0 +1,67 @@
+; Graphics of the Mi Pad 1 (Tegra K1, GK20A) for Windows 10 ARM32, build 15035: compute and drawing for programs,
+; and the desktop itself. If that does not work, the driver comes up without the screen at the next start, and the display
+; driver that is there keeps it (km/record.c).
+
+[Version]
+Signature="$WINDOWS NT$"
+Class=Display
+ClassGuid={4d36e968-e325-11ce-bfc1-08002be10318}
+Provider=%Provider%
+DriverVer=12/28/2026,0.7.0.0
+CatalogFile=mochagpu.cat
+
+[Manufacturer]
+%Provider%=Models,NTarm.10.0
+
+[Models.NTarm.10.0]
+%Device%=Gpu,ACPI\MOCH0016
+
+[DestinationDirs]
+DefaultDestDir=12
+
+[SourceDisksNames]
+1=%Disk%,,,
+
+; NETB_img.bin is NVIDIA's firmware for the graphics unit, taken unchanged from this tablet's own Android (vendor image).
+; Without it the driver starts all the same, but without the graphics unit.
+[SourceDisksFiles]
+mochagpu.sys=1
+NETB_img.bin=1
+
+[Gpu.NT]
+CopyFiles=Files
+AddReg=Settings
+
+[Files]
+mochagpu.sys
+NETB_img.bin
+
+; 15035 gives an adapter up that names no user-mode driver. The file is ../gpu-direct3d and is not installed from here: without
+; it, programs that ask this adapter for Direct3D are told "not supported" and take the software renderer.
+; The second value: this firmware's ACPI device is not the one that made the picture at the start. Without it the graphics kernel
+; refuses a device without a screen (C01E0004). The driver itself changes it at every start (km/driver.c, TellScreen). The name is
+; spelled as the graphics kernel spells it. Desktop: 0 never with the screen, 1 as the last starts went, 2 always;
+; it begins with 0, and ../gpu-card-6 has a file to switch it on.
+[Settings]
+HKR,,UserModeDriverName,0x00010000,"mochaum.dll","mochaum.dll","mochaum.dll"
+HKLM,"SYSTEM\CurrentControlSet\Control\GraphicsDrivers",DisableAutoAcpiPostDeivce,0x00010001,1
+
+[Gpu.NT.Services]
+AddService=mochagpu,0x00000002,Service
+
+[Service]
+DisplayName=%Device%
+ServiceType=1
+StartType=3
+ErrorControl=0
+LoadOrderGroup=Video
+ServiceBinary=%12%\mochagpu.sys
+AddReg=ServiceSettings
+
+[ServiceSettings]
+HKR,,Desktop,0x00010003,0
+
+[Strings]
+Provider="Mocha board project"
+Device="Mocha Tegra K1 graphics (GK20A)"
+Disk="Mocha graphics driver"

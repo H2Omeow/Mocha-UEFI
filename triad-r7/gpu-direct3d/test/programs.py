@@ -19,6 +19,7 @@ from shade import Thread, Unknown, f32, u32
 
 VALUE = 0x90             # where VALUE, which is register 1 of the shaders, travels from one program to the next (nvc0_program.c)
 ORDER = ['vs', 'ps_colour', 'ps_picture', 'ps_sums', 'ps_flow', 'ps_lookup', 'gs', 'vs_number', 'vs_mixed', 'ps_side', 'ps_which', 'ps_face']      # as mochad3d.c makes them
+NEWER = ['vs_high', 'ps_gather', 'ps_lod', 'ps_about', 'ps_samples', 'ps_number', 'ps_place', 'ps_covered', 'ps_mask', 'ps_cube', 'ps_two']    # and those for 10.1
 
 
 class Program(bytes):
@@ -34,9 +35,9 @@ def find_head(w, notes):
     return memory[at[0]:at[0] + 80]
 
 
-def collect(folder, layout):
+def collect(folder, layout, newer=False):
     """Runs the test program up to its first draw; every program that has been compiled by then"""
-    w = check.start(folder, layout)
+    w, order = check.start(folder, layout, 'newer' if newer else 'direct'), ORDER + NEWER if newer else ORDER
     base, names, state, got, back = 0x10000000, {n: at for at, n in w.symbols['mochaum.dll']}, {}, [], []
 
     def begins(uc, *_):
@@ -67,15 +68,16 @@ def collect(folder, layout):
     except Fault as e:
         if str(e) != 'enough':
             raise
-    return dict(zip(ORDER, got[-len(ORDER):]))
+    return dict(zip(order, got[-len(order):]))
 
 
 def nothing(*a):
     raise Unknown(f'asks for {[hex(x) if isinstance(x, int) else x for x in a]}')
 
 
-def pixel(code, x, y, values=(), constants=nothing, texture=None, triangle=0, front=True):
-    """The colour of the dot x, y; None if it is thrown away. values: what comes from the corners, all with w = 1"""
+def pixel(code, x, y, values=(), constants=nothing, texture=None, triangle=0, front=True, system=None, numbers=4, where=None):
+    """The colour of the dot x, y; None if it is thrown away. values: what comes from the corners, all with w = 1. numbers: more than the four of
+    one colour, as they are; where: takes for each input at which part of the dot the program asks for it"""
     def attribute(at, vertex):
         place = {0x70: x + 0.5, 0x74: y + 0.5, 0x78: 0.0, 0x7c: 1.0}
         if at in place:
@@ -84,10 +86,12 @@ def pixel(code, x, y, values=(), constants=nothing, texture=None, triangle=0, fr
             return triangle if at == 0x60 else 0xffffffff * front
         i = (at - VALUE) // 4
         return u32(values[i]) if 0 <= i < len(values) else nothing('attribute', at)
-    t = Thread(code, constants, attribute, texture).run()
+    t = Thread(code, constants, attribute, texture, system).run()
     pixel.seen |= t.seen
     pixel.steps = max(pixel.steps, t.steps)
-    return None if t.out is None else [f32(t.reg(k)) for k in range(4)]
+    if where is not None:
+        where.update(t.where)
+    return None if t.out is None else [f32(t.reg(k)) for k in range(4)] if numbers == 4 else [t.reg(k) for k in range(numbers)]
 
 
 pixel.seen, pixel.steps = set(), 0
@@ -148,6 +152,148 @@ def shapes(code, triangle):
     """The geometry shader: three corners in, lists of corners out"""
     t = Thread(code, nothing, lambda at, vertex: u32(triangle[vertex][at]), system={0x11: 0}).run()
     return [[{at: f32(v) for at, v in c.items()} for c in p] for p in t.primitives if p]
+
+
+# ------------------------------------------------------------------ Direct3D 10.1
+PLACES = [(-0.125, -0.375), (0.375, -0.125), (-0.375, 0.125), (0.125, 0.375)]
+
+
+def gather_red(x, y):
+    return (min(max(x, 0), 3) * 40 + min(max(y, 0), 3) * 11 + 7) / 255
+
+
+def gather_must(x, y):
+    i, j = x & 3, y & 3
+    a = [gather_red(*p) for p in ((i, j + 1), (i + 1, j + 1), (i + 1, j), (i, j))]
+    b = [gather_red(*p) for p in ((i + 1, j), (i + 2, j), (i + 2, j - 1), (i + 1, j - 1))]
+    return [p + 10 * q for p, q in zip(a, reversed(b))]
+
+
+def neighbours(q):
+    """Picture 1 of 4 x 4, four dots of it at once: below left, below right, above right, above left"""
+    if q['kind'] != 'gather' or q['handle'] != (101 | 50 << 20) or q['part']:
+        raise Unknown(f'not the four neighbours: {q}')
+    x, y = (math.floor(f32(v) * 4 - 0.5) + q['offset'][i] for i, v in enumerate(q['at']))
+    return [u32(gather_red(*p)) for p in ((x, y + 1), (x + 1, y + 1), (x + 1, y), (x, y))]
+
+
+def sizes(q):
+    """Picture 0 with 64 dots and four sizes on 32 dots of the target; the chip says both numbers in steps of 1/256, first the one without limits"""
+    if q['kind'] != 'fits' or q['handle'] != (100 | 50 << 20):
+        raise Unknown(f'not which size fits: {q}')
+    level = 1.0 if abs(f32(q['at'][0]) - sizes.at) < 1e-6 else 4.0 if abs(f32(q['at'][0]) - 8 * sizes.at) < 1e-5 else nothing(q)
+    return [int(level * 256) & 0xffff, int(min(max(level, 0), 3) * 256), 0, 0]
+
+
+def samples(q):
+    """Picture 0 with four samples for each dot; their red says which dot and which sample it is"""
+    if q['handle'] & 0xfffff != 100:
+        raise Unknown(f'the wrong picture: {q["handle"]:#x}')
+    if q['kind'] == 'type':
+        return [nothing, nothing, 4, nothing]
+    if q['kind'] != 'dot' or q['sample'] > 3:
+        raise Unknown(f'not a sample: {q}')
+    return [u32(float(q['at'][0] + 100 * q['at'][1] + 10000 * q['sample']))] + [0xdead] * 3
+
+
+def about(count):
+    return lambda buffer, at: count if (buffer, at) == (15, 0x220) else handles(buffer, at)
+
+
+def cubes(q):
+    """Picture 0 with two cubes: which side is it"""
+    if q['handle'] != (100 | 50 << 20) or q['kind'] not in ('level', 'zero') or f32(q.get('level', 0)):
+        raise Unknown(f'not the cubes: {q}')
+    v = [f32(a) for a in q['at']]
+    way = max(range(3), key=lambda i: abs(v[i]))
+    if sorted(map(abs, v)) != [0, 0, 1]:
+        return [u32(-1.0)] * 4
+    return [u32(c) for c in cube_dot(q['row'] * 6 + 2 * way + (v[way] < 0))]
+
+
+def cube_dot(layer):
+    return [(layer * 20 + 5) / 255, (255 - layer * 20) / 255, layer * 3 / 255, 1.0]
+
+
+def look_newer(have):
+    bad = []
+
+    def compare(name, function):
+        try:
+            wrong = function()
+        except (Unknown, KeyError, IndexError) as e:
+            wrong = f'{type(e).__name__} {e}'
+        bad.append((name, wrong))
+
+    def dots(must, make, places):
+        for x, y in places:
+            v = make(x, y)
+            if not near(v, must(x, y)) or len(v) != len(must(x, y)):
+                return f'{x},{y} is {v} and not {must(x, y)}'
+
+    def high():
+        given = [None] * 80 + [0.25, -0.5, 0.75, 1.0, 5.0, 6.0, 7.0, 8.0]
+        out = list(corners(have['vs_high'], given).values())
+        return None if near(out, given[80:]) else f'{out}'
+
+    def lod(x, y):
+        sizes.at = (x + 0.5) / 32
+        return pixel(have['ps_lod'], x, y, [(x + 0.5) / 32, (y + 0.5) / 32], constants=handles, texture=sizes)
+
+    def number():
+        for k in range(4):
+            out = pixel(have['ps_number'], 5, 5, system={('dot', 5): k})
+            if not near(out, [0.2 * (k + 1), 0, 0, 1]):
+                return f'sample {k}: {out}'
+
+    def place(name):                                                         # the chip runs it for each sample and takes the value there: the same word for both
+        where = {}
+        out = pixel(have[name], 5, 5, [(5 + 0.375) / 32, (5 + 0.875) / 32], where=where)
+        if not near(out, [0.375, 0.875, 1, 1]) or [where.get(VALUE + 4 * i) for i in range(2)] != [1, 1]:
+            return f'{out}, taken at {where}'
+
+    def middle():
+        where = {}
+        pixel(have['ps_colour'], 5, 5, [1.0] * 4, where=where)
+        return None if {where.get(VALUE + 4 * i) for i in range(4)} == {0} else f'{where}'
+
+    def mask():
+        for x in range(4):
+            out = pixel(have['ps_mask'], x, 0, [0.25, 0.5, 0.75, 1.0], numbers=5)
+            if not near([f32(v) for v in out[:4]], [0.25, 0.5, 0.75, 1.0]) or out[4] != 1 << x:
+                return f'dot {x}: {out}'
+
+    def two_targets():
+        out = pixel(have['ps_two'], 0, 0, [0.25, 0.5, 0.75, 1.0], numbers=8)
+        return None if [f32(v) for v in out] == [0.25, 0.5, 0.75, 1.0] * 2 else f'{out}'
+
+    def heads():
+        out = [f'{n}: {x}' for n, code in have.items() for x in header.wrong(code.head, code)]
+        out += [f'{n}: says that it writes {what} colours' for n, want in (('ps_two', 0xff), ('ps_mask', 0xf), ('ps_number', 0xf))
+                if (what := struct.unpack_from('<I', have[n].head, 72)[0]) != want]
+        out += [f'{n}: samples {header.bits(have[n].head, 608, 1)}' for n in NEWER[1:] if header.bits(have[n].head, 608, 1) != (n == 'ps_mask')]
+        return '; '.join(out) or None
+
+    every = [(x, y) for y in range(32) for x in range(32)]
+    compare('corners in the registers 20 and 21', high)
+    compare('four neighbours at once', lambda: dots(gather_must, lambda x, y: pixel(have['ps_gather'], x, y, constants=handles, texture=neighbours), every[:4] + every[::11]))
+    compare('which size fits', lambda: dots(lambda x, y: [1, 1, 3, 4], lod, every[::97]))
+    for count in (1, 2, 4):
+        compare(f'how many samples and where, {count} drawn into', lambda: dots(
+            lambda x, y: [4, count, *(PLACES[x & 3] if y < 16 or count == 4 else [(x & 1) / 2 - 0.25] * 2 if count == 2 and x & 3 < 2 else (0, 0))],
+            lambda x, y: pixel(have['ps_about'], x, y, constants=about(count), texture=samples), every[:4] + every[500:560:7]))
+    compare('all samples of a dot', lambda: dots(lambda x, y: [x + 100 * y + 10000 * k for k in range(4)], lambda x, y: pixel(
+        have['ps_samples'], x, y, constants=handles, texture=samples), every[::29]))
+    compare('which sample it is', number)
+    compare('a value at each sample', lambda: place('ps_place'))
+    compare('a value at a place that is covered', lambda: place('ps_covered'))
+    compare('others are taken in the middle', middle)
+    compare('which samples are written', mask)
+    compare('two cubes', lambda: dots(lambda x, y: cube_dot((x & 1) * 6 + (y & 7)) if y & 7 < 6 else [0] * 4,
+                                      lambda x, y: pixel(have['ps_cube'], x, y, constants=handles, texture=cubes), every[::3]))
+    compare('two targets', two_targets)
+    compare('the heads of the programs', heads)
+    return bad
 
 
 def look(have):
@@ -231,9 +377,10 @@ def main():
     folder = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(dir='/var/tmp') as t:
         layout = layouts.read(Path(t))
-    have = collect(folder, layout)
+    have, new = collect(folder, layout), collect(folder, layout, True)
     wrong = 0
-    for name, what in look(have):
+    print(f'the programs for 10.0 are {"the same" if all(new[n] == have[n] for n in ORDER) else "others"} on a device for 10.1')
+    for name, what in look(have) + look_newer(new):
         wrong += what is not None
         print('NOT' if what else 'OK ', name, *([f'\n      {what}'] if what else []))
     print(f'{len(have)} programs, {len(pixel.seen)} kinds of instructions, at most {pixel.steps} steps for a dot')

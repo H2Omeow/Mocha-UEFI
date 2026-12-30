@@ -68,7 +68,12 @@
              } else {
                 assert(!decl->Declaration.Semantic);
                 var->data.location = VERT_ATTRIB_GENERIC0 + idx;
-@@ -344,7 +375,7 @@
+@@ -341,10 +372,12 @@
+             var->data.index = 0;
+             var->data.interpolation =
+                ttn_translate_interp_mode(decl->Interp.Interpolate);
++            var->data.centroid = decl->Interp.Location == TGSI_INTERPOLATE_LOC_CENTROID;
++            var->data.sample = decl->Interp.Location == TGSI_INTERPOLATE_LOC_SAMPLE;
  
              c->inputs[idx] = var;
  
@@ -77,7 +82,7 @@
                 b->shader->info.inputs_read |= 1ull << (var->data.location + i);
  
              break;
-@@ -411,7 +442,8 @@
+@@ -411,7 +444,8 @@
                 if (var->data.location == VARYING_SLOT_FOGC ||
                     var->data.location == VARYING_SLOT_PSIZ) {
                    var->type = glsl_float_type();
@@ -87,7 +92,7 @@
                    var->type = glsl_int_type();
                 } else if (b->shader->options->compact_arrays &&
                            var->data.location == VARYING_SLOT_CLIP_DIST0) {
-@@ -574,8 +606,12 @@
+@@ -574,8 +608,12 @@
        break;
  
     case TGSI_FILE_IMMEDIATE:
@@ -102,7 +107,7 @@
        assert(!dim);
        break;
  
-@@ -587,7 +623,8 @@
+@@ -587,7 +625,8 @@
  
        switch (c->scan->system_value_semantic_name[index]) {
        case TGSI_SEMANTIC_VERTEXID_NOBASE:
@@ -112,7 +117,7 @@
           break;
        case TGSI_SEMANTIC_VERTEXID:
           load = nir_load_vertex_id(b);
-@@ -628,6 +665,12 @@
+@@ -628,6 +667,12 @@
        case TGSI_SEMANTIC_TESS_DEFAULT_OUTER_LEVEL:
           load = nir_load_tess_level_outer_default(b);
           break;
@@ -125,7 +130,7 @@
        case TGSI_SEMANTIC_SAMPLEID:
           load = nir_load_sample_id(b);
           b->shader->info.fs.uses_sample_shading = true;
-@@ -648,7 +691,7 @@
+@@ -648,7 +693,7 @@
     case TGSI_FILE_INPUT:
        if (c->scan->processor == PIPE_SHADER_FRAGMENT &&
            c->scan->input_semantic_name[index] == TGSI_SEMANTIC_FACE) {
@@ -134,7 +139,7 @@
           return nir_src_for_ssa(ttn_emulate_tgsi_front_face(c));
        } else if (c->scan->processor == PIPE_SHADER_FRAGMENT &&
            c->scan->input_semantic_name[index] == TGSI_SEMANTIC_POSITION) {
-@@ -659,11 +702,33 @@
+@@ -659,11 +704,33 @@
           assert(!c->cap_point_is_sysval && c->input_var_point);
           return nir_src_for_ssa(nir_load_var(&c->build, c->input_var_point));
        } else {
@@ -173,7 +178,7 @@
        }
        break;
  
-@@ -808,6 +873,7 @@
+@@ -808,6 +875,7 @@
     if (tgsi_src->File == TGSI_FILE_NULL) {
        return nir_imm_float(b, 0.0);
     } else if (tgsi_src->File == TGSI_FILE_SAMPLER ||
@@ -181,23 +186,19 @@
                tgsi_src->File == TGSI_FILE_IMAGE ||
                tgsi_src->File == TGSI_FILE_BUFFER) {
        /* Only the index of the resource gets used in texturing, and it will
-@@ -1820,6 +1886,336 @@
+@@ -1820,6 +1888,387 @@
     [TGSI_OPCODE_I64ABS] = nir_op_iabs,
  };
  
-+/* What a view declared as TGSI_TEXTURE_x is for the sampling instructions.  A picture with
-+ * several samples is one with a single sample here.
-+ */
++/* What a view declared as TGSI_TEXTURE_x is for the sampling instructions. */
 +static void
 +ttn_view_info(struct ttn_compile *c, unsigned view, nir_tex_instr *instr)
 +{
 +   unsigned target = view < c->num_samp_types ? c->samp_targets[view] : TGSI_TEXTURE_2D;
 +   bool shadow;
 +
-+   if (target == TGSI_TEXTURE_2D_MSAA || target == TGSI_TEXTURE_UNKNOWN)
++   if (target == TGSI_TEXTURE_UNKNOWN)
 +      target = TGSI_TEXTURE_2D;
-+   else if (target == TGSI_TEXTURE_2D_ARRAY_MSAA)
-+      target = TGSI_TEXTURE_2D_ARRAY;
 +
 +   get_texture_info(target, &instr->sampler_dim, &shadow, &instr->is_array);
 +}
@@ -216,7 +217,7 @@
 +   struct tgsi_full_instruction *tgsi_inst = &c->token->FullInstruction;
 +   unsigned tgsi_op = tgsi_inst->Instruction.Opcode;
 +   unsigned view = tgsi_inst->Src[1].Register.Index;
-+   unsigned samp = tgsi_op == TGSI_OPCODE_SAMPLE_I ? view : tgsi_inst->Src[2].Register.Index;
++   unsigned samp = tgsi_op == TGSI_OPCODE_SAMPLE_I || tgsi_op == TGSI_OPCODE_SAMPLE_I_MS ? view : tgsi_inst->Src[2].Register.Index;
 +   nir_tex_instr shape = { 0 }, *instr;
 +   nir_tex_src srcs[8];
 +   unsigned n = 0, comps, i;
@@ -254,13 +255,18 @@
 +      break;
 +   case TGSI_OPCODE_SAMPLE_I:
 +      op = nir_texop_txf;
-+      if (shape.sampler_dim != GLSL_SAMPLER_DIM_BUF) {
-+         unsigned target = view < c->num_samp_types ? c->samp_targets[view] : 0;
-+         bool ms = target == TGSI_TEXTURE_2D_MSAA || target == TGSI_TEXTURE_2D_ARRAY_MSAA;
-+
-+         srcs[n++] = nir_tex_src_for_ssa(nir_tex_src_lod,
-+                                         ms ? nir_imm_int(b, 0) : ttn_channel(b, src[0], W));
-+      }
++      if (shape.sampler_dim != GLSL_SAMPLER_DIM_BUF)
++         srcs[n++] = nir_tex_src_for_ssa(nir_tex_src_lod, ttn_channel(b, src[0], W));
++      break;
++   case TGSI_OPCODE_SAMPLE_I_MS:
++      op = nir_texop_txf_ms;
++      srcs[n++] = nir_tex_src_for_ssa(nir_tex_src_ms_index, ttn_channel(b, src[2], X));
++      break;
++   case TGSI_OPCODE_GATHER4:
++      op = nir_texop_tg4;
++      break;
++   case TGSI_OPCODE_LOD:
++      op = nir_texop_lod;
 +      break;
 +   default:
 +      unreachable("not a sampling instruction");
@@ -272,9 +278,12 @@
 +      nir_def *def = ttn_src_for_file_and_index(c, off->File, off->Index,
 +                                                NULL, NULL, NULL, false).ssa;
 +
-+      srcs[n++] = nir_tex_src_for_ssa(nir_tex_src_offset,
-+                                      nir_trim_vector(b, ttn_swizzle_raw(b, def, off->SwizzleX, off->SwizzleY,
-+                                                                         off->SwizzleZ, off->SwizzleZ), comps));
++      def = nir_trim_vector(b, ttn_swizzle_raw(b, def, off->SwizzleX, off->SwizzleY,
++                                               off->SwizzleZ, off->SwizzleZ), comps);
++      if (op == nir_texop_txf_ms)      /* the GPU has no room for it there */
++         srcs[0].src = nir_src_for_ssa(nir_iadd(b, srcs[0].src.ssa, nir_pad_vector_imm_int(b, def, 0, comps + shape.is_array)));
++      else if (op != nir_texop_lod)
++         srcs[n++] = nir_tex_src_for_ssa(nir_tex_src_offset, def);
 +   }
 +
 +   instr = nir_tex_instr_create(b->shader, n);
@@ -285,7 +294,7 @@
 +   instr->coord_components = comps + shape.is_array;
 +   instr->texture_index = view;
 +   instr->sampler_index = samp;
-+   instr->dest_type = view < c->num_samp_types && c->samp_types[view] ? c->samp_types[view] : nir_type_float32;
++   instr->dest_type = op != nir_texop_lod && view < c->num_samp_types && c->samp_types[view] ? c->samp_types[view] : nir_type_float32;
 +   for (i = 0; i < n; i++)
 +      instr->src[i] = srcs[i];
 +
@@ -319,7 +328,54 @@
 +   nir_builder_instr_insert(b, &levels->instr);
 +
 +   return ttn_view_swizzle(b, nir_vector_insert_imm(b, nir_pad_vector_imm_int(b, &txs->def, 0, 4),
-+                                                    &levels->def, 3), reg);
++                                                    txs->sampler_dim == GLSL_SAMPLER_DIM_MS ? nir_imm_int(b, 1) : &levels->def,
++                                                    3), reg);
++}
++
++/* How many samples a pixel of the view has, or of the targets if src is no view. */
++static nir_def *
++ttn_sample_count(struct ttn_compile *c, const struct tgsi_src_register *reg)
++{
++   nir_builder *b = &c->build;
++   nir_tex_instr *instr;
++
++   if (reg->File != TGSI_FILE_SAMPLER_VIEW)
++      return nir_load_rasterization_samples_amd(b);
++   instr = nir_tex_instr_create(b->shader, 0);
++   ttn_view_info(c, reg->Index, instr);
++   instr->op = nir_texop_texture_samples;
++   instr->dest_type = nir_type_uint32;
++   instr->texture_index = instr->sampler_index = reg->Index;
++   c->num_samplers = MAX2(c->num_samplers, reg->Index + 1);
++   nir_def_init(&instr->instr, &instr->def, 1, 32);
++   nir_builder_instr_insert(b, &instr->instr);
++   return &instr->def;
++}
++
++static nir_def *
++ttn_sample_info(struct ttn_compile *c, nir_def **src)
++{
++   return nir_pad_vector_imm_int(&c->build, ttn_sample_count(c, &c->token->FullInstruction.Src[0].Register), 0, 4);
++}
++
++/* Where sample src[1].x lies, seen from the middle of the pixel: with 4 samples, or with 2. */
++static nir_def *
++ttn_sample_pos(struct ttn_compile *c, nir_def **src)
++{
++   static const float places[4][2] = { { -0.125f, -0.375f }, { 0.375f, -0.125f }, { -0.375f, 0.125f }, { 0.125f, 0.375f } };
++   nir_builder *b = &c->build;
++   nir_def *count = ttn_sample_count(c, &c->token->FullInstruction.Src[0].Register);
++   nir_def *index = ttn_channel(b, src[1], X), *zero = nir_imm_float(b, 0), *res[2];
++
++   for (unsigned i = 0; i < 2; i++) {
++      res[i] = zero;
++      for (unsigned s = 0; s < 4; s++)
++         res[i] = nir_bcsel(b, nir_ieq_imm(b, index, s), nir_imm_float(b, places[s][i]), res[i]);
++      nir_def *two = nir_bcsel(b, nir_ieq_imm(b, index, 0), nir_imm_float(b, -0.25f),
++                               nir_bcsel(b, nir_ieq_imm(b, index, 1), nir_imm_float(b, 0.25f), zero));
++      res[i] = nir_bcsel(b, nir_ieq_imm(b, count, 4), res[i], nir_bcsel(b, nir_ieq_imm(b, count, 2), two, zero));
++   }
++   return nir_vec4(b, res[0], res[1], zero, zero);
 +}
 +
 +static void ttn_add_output_stores(struct ttn_compile *c);
@@ -518,7 +574,7 @@
  static void
  ttn_emit_instruction(struct ttn_compile *c)
  {
-@@ -1829,9 +2225,13 @@
+@@ -1829,9 +2278,13 @@
     unsigned tgsi_op = tgsi_inst->Instruction.Opcode;
     struct tgsi_full_dst_register *tgsi_dst = &tgsi_inst->Dst[0];
  
@@ -533,12 +589,15 @@
     nir_def *src[TGSI_FULL_MAX_SRC_REGISTERS];
     for (i = 0; i < tgsi_inst->Instruction.NumSrcRegs; i++) {
        src[i] = ttn_get_src(c, &tgsi_inst->Src[i], i);
-@@ -1973,6 +2373,49 @@
+@@ -1973,6 +2426,60 @@
        dst = ttn_txq(c, src);
        break;
  
 +   case TGSI_OPCODE_SAMPLE:
 +   case TGSI_OPCODE_SAMPLE_I:
++   case TGSI_OPCODE_SAMPLE_I_MS:
++   case TGSI_OPCODE_GATHER4:
++   case TGSI_OPCODE_LOD:
 +   case TGSI_OPCODE_SAMPLE_B:
 +   case TGSI_OPCODE_SAMPLE_C:
 +   case TGSI_OPCODE_SAMPLE_C_LZ:
@@ -549,6 +608,14 @@
 +
 +   case TGSI_OPCODE_SVIEWINFO:
 +      dst = ttn_sviewinfo(c, src);
++      break;
++
++   case TGSI_OPCODE_SAMPLE_POS:
++      dst = ttn_sample_pos(c, src);
++      break;
++
++   case TGSI_OPCODE_SAMPLE_INFO:
++      dst = ttn_sample_info(c, src);
 +      break;
 +
 +   case TGSI_OPCODE_EMIT:
@@ -583,7 +650,7 @@
     case TGSI_OPCODE_LOAD:
     case TGSI_OPCODE_STORE:
        dst = ttn_mem(c, src);
-@@ -1998,6 +2441,7 @@
+@@ -1998,6 +2505,7 @@
        break;
  
     case TGSI_OPCODE_BGNLOOP:
@@ -591,7 +658,7 @@
        nir_push_loop(&c->build);
        break;
  
-@@ -2006,11 +2450,13 @@
+@@ -2006,11 +2514,13 @@
        break;
  
     case TGSI_OPCODE_CONT:
@@ -606,7 +673,7 @@
        break;
  
     case TGSI_OPCODE_BARRIER:
-@@ -2037,9 +2483,9 @@
+@@ -2037,9 +2547,9 @@
        if (op_trans[tgsi_op] != 0 || tgsi_op == TGSI_OPCODE_MOV) {
           dst = ttn_alu(b, op_trans[tgsi_op], dst_bitsize, src);
        } else {
@@ -617,7 +684,7 @@
        }
        break;
     }
-@@ -2085,7 +2531,20 @@
+@@ -2085,7 +2595,20 @@
           reg = c->addr_reg;
        }
  
@@ -639,7 +706,7 @@
           nir_def *indirect = ttn_src_for_indirect(c, &tgsi_dst->Indirect);
           nir_store_reg_indirect(b, dst, reg, indirect, .base = base_offset,
                                  .write_mask = tgsi_dst->Register.WriteMask);
-@@ -2108,12 +2567,17 @@
+@@ -2108,12 +2631,17 @@
  ttn_add_output_stores(struct ttn_compile *c)
  {
     nir_builder *b = &c->build;
@@ -657,7 +724,7 @@
        nir_def *store_value =
           nir_build_load_reg(b, 4, 32, c->output_regs[i].reg,
                              .base = c->output_regs[i].offset);
-@@ -2134,14 +2598,15 @@
+@@ -2134,14 +2662,15 @@
           /* FOGC, LAYER, and PSIZ are scalar values */
           if (var->data.location == VARYING_SLOT_FOGC ||
               var->data.location == VARYING_SLOT_LAYER ||
@@ -676,7 +743,7 @@
              else
                 store_mask = 0;
           }
-@@ -2330,6 +2795,29 @@
+@@ -2330,6 +2859,29 @@
           if (s->info.stage == MESA_SHADER_COMPUTE)
              s->info.cs.user_data_components_amd = value;
           break;
@@ -706,7 +773,7 @@
        case TGSI_PROPERTY_NUM_CLIPDIST_ENABLED:
           s->info.clip_distance_array_size = value;
           break;
-@@ -2363,9 +2851,16 @@
+@@ -2363,9 +2915,16 @@
  
     c->num_samp_types = scan.file_max[TGSI_FILE_SAMPLER_VIEW] + 1;
     c->samp_types = rzalloc_array(c, nir_alu_type, c->num_samp_types);
@@ -964,6 +1031,24 @@
  
     /* shader builtin library is per-screen, but we need a context for m2mf */
     nvc0_program_library_upload(nvc0);
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_context.h
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_context.h
+@@ -137,6 +137,7 @@
+ #define NVC0_CB_AUX_UBO_SIZE        ((NVC0_MAX_PIPE_CONSTBUFS - 1) * 4 * 4)
+ /* 8 sets of 32-bits integer pairs sample offsets */
+ #define NVC0_CB_AUX_SAMPLE_INFO     0x1a0 /* FP */
++#define NVC0_CB_AUX_SAMPLE_COUNT    0x220 /* FP, behind the places of 8 samples */
+ /* 256 bytes, though only 64 bytes used before GM200 */
+ #define NVC0_CB_AUX_SAMPLE_SIZE     (8 * 2 * 4 * 4)
+ /* draw parameters (index bias, base instance, drawid)
+@@ -164,6 +165,7 @@
+ 
+ bool nvc0_blitctx_create(struct nvc0_context *);
+ void nvc0_blitctx_destroy(struct nvc0_context *);
++void nvc0_blit_turned(struct pipe_context *, const struct pipe_blit_info *, bool sideways);
+ 
+ struct nvc0_resident {
+    struct list_head list;
 --- a/src/gallium/drivers/nouveau/nvc0/nvc0_miptree.c
 +++ b/src/gallium/drivers/nouveau/nvc0/nvc0_miptree.c
 @@ -554,7 +554,7 @@
@@ -1072,6 +1157,18 @@
        ret = nouveau_getparam(dev, NOUVEAU_GETPARAM_GRAPH_UNITS, &value);
        if (ret)
           FAIL_SCREEN_INIT("NOUVEAU_GETPARAM_GRAPH_UNITS failed: %d\n", ret);
+--- a/src/gallium/drivers/nouveau/nvc0/nvc0_state_validate.c
++++ b/src/gallium/drivers/nouveau/nvc0/nvc0_state_validate.c
+@@ -127,6 +127,9 @@
+       PUSH_DATAf(push, xy[0]);
+       PUSH_DATAf(push, xy[1]);
+    }
++   BEGIN_1IC0(push, NVC0_3D(CB_POS), 2);
++   PUSH_DATA (push, NVC0_CB_AUX_SAMPLE_COUNT);
++   PUSH_DATA (push, ms);
+ }
+ 
+ static void
 --- a/src/gallium/drivers/nouveau/nvc0/nvc0_surface.c
 +++ b/src/gallium/drivers/nouveau/nvc0/nvc0_surface.c
 @@ -788,7 +788,7 @@
@@ -1092,7 +1189,62 @@
     simple_mtx_unlock(&nvc0->screen->state_lock);
  }
  
-@@ -1726,7 +1726,7 @@
+@@ -1223,8 +1223,11 @@
+    nvc0->base.pipe.set_min_samples(&nvc0->base.pipe, blit->saved.min_samples);
+ }
+ 
++/* sideways: the lines of the source become columns of the target. With negative sizes of the source box, which go the other way,
++ * that is every turn and every mirror. */
+ static void
+-nvc0_blit_3d(struct nvc0_context *nvc0, const struct pipe_blit_info *info)
++nvc0_blit_3d(struct nvc0_context *nvc0, const struct pipe_blit_info *info,
++             bool sideways)
+ {
+    struct nvc0_screen *screen = nvc0->screen;
+    struct nvc0_blitctx *blit = nvc0->blit;
+@@ -1257,11 +1260,13 @@
+ 
+    nvc0_state_validate_3d(nvc0, ~0);
+ 
+-   x_range = (float)info->src.box.width / (float)info->dst.box.width;
+-   y_range = (float)info->src.box.height / (float)info->dst.box.height;
++   /* the sides of the target along which x and y of the source go */
++   const struct pipe_box *to = &info->dst.box;
++   x_range = (float)info->src.box.width / (float)(sideways ? to->height : to->width);
++   y_range = (float)info->src.box.height / (float)(sideways ? to->width : to->height);
+ 
+-   x0 = (float)info->src.box.x - x_range * (float)info->dst.box.x;
+-   y0 = (float)info->src.box.y - y_range * (float)info->dst.box.y;
++   x0 = (float)info->src.box.x - x_range * (float)(sideways ? to->y : to->x);
++   y0 = (float)info->src.box.y - y_range * (float)(sideways ? to->x : to->y);
+ 
+    x1 = x0 + 32768.0f * x_range;
+    y1 = y0 + 32768.0f * y_range;
+@@ -1422,14 +1427,14 @@
+ 
+       *(vbuf++) = fui(32768.0f);
+       *(vbuf++) = fui(0.0f);
+-      *(vbuf++) = fui(x1);
+-      *(vbuf++) = fui(y0);
++      *(vbuf++) = fui(sideways ? x0 : x1);
++      *(vbuf++) = fui(sideways ? y1 : y0);
+       *(vbuf++) = fui(z);
+ 
+       *(vbuf++) = fui(0.0f);
+       *(vbuf++) = fui(32768.0f);
+-      *(vbuf++) = fui(x0);
+-      *(vbuf++) = fui(y1);
++      *(vbuf++) = fui(sideways ? x1 : x0);
++      *(vbuf++) = fui(sideways ? y0 : y1);
+       *(vbuf++) = fui(z);
+ 
+       IMMED_NVC0(push, NVC0_3D(VERTEX_BEGIN_GL),
+@@ -1722,16 +1727,36 @@
+    if (!eng3d)
+       nvc0_blit_eng2d(nvc0, info);
+    else
+-      nvc0_blit_3d(nvc0, info);
++      nvc0_blit_3d(nvc0, info, false);
  
     if (nvc0->screen->num_occlusion_queries_active)
        IMMED_NVC0(push, NVC0_3D(SAMPLECNT_ENABLE), 1);
@@ -1101,6 +1253,31 @@
     simple_mtx_unlock(&nvc0->screen->state_lock);
  
     NOUVEAU_DRV_STAT(&nvc0->screen->base, tex_blit_count, 1);
+ }
+ 
++/* A picture that is turned on its way to the screen: colours only, always by the 3D unit. */
++void
++nvc0_blit_turned(struct pipe_context *pipe, const struct pipe_blit_info *info,
++                 bool sideways)
++{
++   struct nvc0_context *nvc0 = nvc0_context(pipe);
++   struct nouveau_pushbuf *push = nvc0->base.pushbuf;
++
++   if (!info->src.box.width || !info->src.box.height ||
++       info->dst.box.width <= 0 || info->dst.box.height <= 0)
++      return;
++   simple_mtx_lock(&nvc0->screen->state_lock);
++   if (nvc0->screen->num_occlusion_queries_active)
++      IMMED_NVC0(push, NVC0_3D(SAMPLECNT_ENABLE), 0);
++   nvc0_blit_3d(nvc0, info, sideways);
++   if (nvc0->screen->num_occlusion_queries_active)
++      IMMED_NVC0(push, NVC0_3D(SAMPLECNT_ENABLE), 1);
++   simple_mtx_unlock(&nvc0->screen->state_lock);
++}
++
+ static void
+ nvc0_flush_resource(struct pipe_context *ctx,
+                     struct pipe_resource *resource)
 --- a/src/gallium/drivers/nouveau/nvc0/nvc0_vbo.c
 +++ b/src/gallium/drivers/nouveau/nvc0/nvc0_vbo.c
 @@ -350,6 +350,10 @@
@@ -1204,9 +1381,35 @@
  
  
  static void APIENTRY DestroyDevice(D3D10DDI_HDEVICE hDevice);
-@@ -129,11 +130,29 @@
+@@ -108,16 +109,20 @@
+       DebugPrintf("pUMCallbacks = %p\n", pCreateData->pUMCallbacks);
+    }
+ 
++   bool level_10_1 = false;
+    switch (pCreateData->Interface) {
+    case D3D10_0_DDI_INTERFACE_VERSION:
+    case D3D10_0_x_DDI_INTERFACE_VERSION:
+    case D3D10_0_7_DDI_INTERFACE_VERSION:
+-#if SUPPORT_D3D10_1
++      break;
+    case D3D10_1_DDI_INTERFACE_VERSION:
+    case D3D10_1_x_DDI_INTERFACE_VERSION:
+    case D3D10_1_7_DDI_INTERFACE_VERSION:
+-#endif
+-      break;
++      if (CastAdapter(hAdapter)->level_10_1) {
++         level_10_1 = true;
++         break;
++      }
++      FALLTHROUGH;
+    default:
+       DebugPrintf("%s: unsupported interface version 0x%08x\n",
+                   __func__, pCreateData->Interface);
+@@ -128,12 +133,31 @@
+ 
     Device *pDevice = CastDevice(pCreateData->hDrvDevice);
     memset(pDevice, 0, sizeof *pDevice);
++   pDevice->level_10_1 = level_10_1;
  
 -   struct pipe_screen *screen = pAdapter->screen;
 +   struct mocha_device kernel = {};
@@ -1235,7 +1438,28 @@
     pDevice->empty_vs = CreateEmptyShader(pDevice, PIPE_SHADER_VERTEX);
     pDevice->empty_fs = CreateEmptyShader(pDevice, PIPE_SHADER_FRAGMENT);
  
-@@ -346,23 +365,24 @@
+@@ -271,8 +295,8 @@
+       p10_1DeviceFuncs->pfnCreateShaderResourceView = CreateShaderResourceView1;
+       p10_1DeviceFuncs->pfnCalcPrivateBlendStateSize = CalcPrivateBlendStateSize1;
+       p10_1DeviceFuncs->pfnCreateBlendState = CreateBlendState1;
+-      p10_1DeviceFuncs->pfnResourceConvert = ResourceCopy;
+-      p10_1DeviceFuncs->pfnResourceConvertRegion = ResourceCopyRegion;
++      p10_1DeviceFuncs->pfnResourceConvert = ResourceConvert;
++      p10_1DeviceFuncs->pfnResourceConvertRegion = ResourceConvertRegion;
+    }
+ 
+    /*
+@@ -293,7 +317,8 @@
+    pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions->pfnBlt =
+       _Blt;
+ 
+-   if (0) {
++   /* If the desktop is drawn by this GPU too, it takes the pictures of the programs as they are. */
++   if (mocha_screen_has_desktop(screen)) {
+       return S_OK;
+    } else {
+       // Tell DXGI to not use the shared resource presentation path when
+@@ -346,23 +371,24 @@
     }
  
     for (i = 0; i < PIPE_MAX_ATTRIBS; ++i) {
@@ -1266,21 +1490,93 @@
  }
  
  
-@@ -431,6 +451,8 @@
+@@ -431,6 +457,41 @@
     struct pipe_context *pipe = CastPipeContext(hDevice);
  
     pipe->flush(pipe, NULL, 0);
 +   if (mocha_screen_lost(pipe->screen))
 +      SetError(hDevice, D3DDDIERR_DEVICEREMOVED);
++}
++
++
++/* Direct3D 10.1 wants 4 samples in the places that Microsoft has laid down, and these are the places of the GPU. With 2 the places
++ * are the same as well, but the first is the second; they are offered because programs count upwards and stop at the first number that
++ * is missing. 8 are not wanted before Direct3D 11. */
++static bool
++HasSamples(D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, UINT SampleCount)
++{
++   struct pipe_screen *screen = CastPipeContext(hDevice)->screen;
++
++   /* Windows makes no device unless all members of a family say the same as the format without a type at its head, and those that are
++    * only views of a depth buffer say no. */
++   switch (Format) {
++   case DXGI_FORMAT_R32G32B32A32_TYPELESS: Format = DXGI_FORMAT_R32G32B32A32_FLOAT; break;
++   case DXGI_FORMAT_R32G32_TYPELESS: Format = DXGI_FORMAT_R32G32_FLOAT; break;
++   case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
++   case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
++   case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
++   case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
++      return false;
++   default: break;
++   }
++
++   enum pipe_format format = FormatTranslate(Format, false), depth = FormatTranslate(Format, true);
++
++   if (!CastDevice(hDevice)->level_10_1 || (SampleCount != 2 && SampleCount != 4) || Format == DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM)
++      return false;
++   if (format != PIPE_FORMAT_NONE && !util_format_is_depth_or_stencil(format) &&
++       screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, SampleCount, SampleCount, PIPE_BIND_RENDER_TARGET))
++      return true;
++   return depth != PIPE_FORMAT_NONE && util_format_is_depth_or_stencil(depth) &&
++          screen->is_format_supported(screen, depth, PIPE_TEXTURE_2D, SampleCount, SampleCount, PIPE_BIND_DEPTH_STENCIL);
  }
  
  
-@@ -519,7 +541,7 @@
+@@ -456,6 +517,10 @@
+    struct pipe_screen *screen = pipe->screen;
+ 
+    *pFormatCaps = 0;
++   /* Also for a depth buffer: programs ask for this one bit whatever they draw into. */
++   if (HasSamples(hDevice, Format, 4)) {
++      *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
++   }
+ 
+    enum pipe_format format = FormatTranslate(Format, false);
+    if (format == PIPE_FORMAT_NONE) {
+@@ -476,24 +541,15 @@
+       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET;
+       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_BLENDABLE;
+ 
+-#if SUPPORT_MSAA
+-      if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
+-                                      PIPE_BIND_RENDER_TARGET)) {
+-         *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET;
+-      }
+-#endif
+    }
+ 
+    if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 0, 0,
+                                    PIPE_BIND_SAMPLER_VIEW)) {
+       *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE;
+ 
+-#if SUPPORT_MSAA
+-      if (screen->is_format_supported(screen, format, PIPE_TEXTURE_2D, 4, 4,
+-                                      PIPE_BIND_RENDER_TARGET)) {
++      if (HasSamples(hDevice, Format, 4)) {
+          *pFormatCaps |= D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
+       }
+-#endif
+    }
+ }
+ 
+@@ -518,8 +574,8 @@
+ {
     //LOG_ENTRYPOINT();
  
-    /* XXX: Disable MSAA */
+-   /* XXX: Disable MSAA */
 -   *pNumQualityLevels = 0;
-+   *pNumQualityLevels = SampleCount == 1 && FormatTranslate(Format, false) != PIPE_FORMAT_NONE;
++   *pNumQualityLevels = SampleCount == 1 ? FormatTranslate(Format, false) != PIPE_FORMAT_NONE :
++                                           HasSamples(hDevice, Format, SampleCount);
  }
  
  
@@ -1406,6 +1702,105 @@
     pElementLayout->state.count = max_elements;
  }
  
+--- a/src/gallium/frontends/d3d10umd/OutputMerger.cpp
++++ b/src/gallium/frontends/d3d10umd/OutputMerger.cpp
+@@ -41,6 +41,35 @@
+ #include "util/format/u_format.h"
+ 
+ 
++struct pipe_surface *
++CurrentSurface(RenderTargetView *pRTView)
++{
++   struct pipe_surface *old = pRTView->surface;
++
++   if (old && old->texture != pRTView->resource->resource) {
++      pRTView->surface = old->context->create_surface(old->context, pRTView->resource->resource, old);
++      pipe_surface_reference(&old, NULL);
++   }
++   return pRTView->surface;
++}
++
++
++void
++RenewTargets(Device *pDevice)
++{
++   bool changed = false;
++
++   for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
++      if (pDevice->targets[i] && CurrentSurface(pDevice->targets[i]) != pDevice->fb.cbufs[i]) {
++         pipe_surface_reference(&pDevice->fb.cbufs[i], pDevice->targets[i]->surface);
++         changed = true;
++      }
++   }
++   if (changed)
++      pDevice->pipe->set_framebuffer_state(pDevice->pipe, &pDevice->fb);
++}
++
++
+ /*
+  * ----------------------------------------------------------------------
+  *
+@@ -130,6 +159,7 @@
+       return;
+    }
+ 
++   pRTView->resource = CastResource(pCreateRenderTargetView->hDrvResource);
+    pRTView->surface = pipe->create_surface(pipe, resource, &desc);
+    assert(pRTView->surface);
+ }
+@@ -153,8 +183,13 @@
+ {
+    LOG_ENTRYPOINT();
+ 
++   Device *pDevice = CastDevice(hDevice);
+    RenderTargetView *pRTView = CastRenderTargetView(hRenderTargetView);
+ 
++   for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; ++i) {
++      if (pDevice->targets[i] == pRTView)
++         pDevice->targets[i] = NULL;
++   }
+    pipe_surface_reference(&pRTView->surface, NULL);
+ }
+ 
+@@ -753,6 +788,7 @@
+ 
+    pDevice->fb.nr_cbufs = 0;
+    for (unsigned i = 0; i < RTargets; ++i) {
++      pDevice->targets[i] = CastRenderTargetView(phRenderTargetView[i]);
+       pipe_surface_reference(&pDevice->fb.cbufs[i],
+                              CastPipeRenderTargetView(phRenderTargetView[i]));
+       if (pDevice->fb.cbufs[i]) {
+@@ -761,6 +797,7 @@
+    }
+ 
+    for (unsigned i = RTargets; i < PIPE_MAX_COLOR_BUFS; ++i) {
++      pDevice->targets[i] = NULL;
+       pipe_surface_reference(&pDevice->fb.cbufs[i], NULL);
+    }
+ 
+@@ -777,6 +814,22 @@
+    pDevice->fb.height = height;
+ 
+    pipe->set_framebuffer_state(pipe, &pDevice->fb);
++   UpdateSamples(pDevice);
++}
++
++
++void
++UpdateSamples(Device *pDevice)
++{
++   struct pipe_context *pipe = pDevice->pipe;
++   unsigned samples;
++
++   if (!pDevice->level_10_1)
++      return;
++   samples = MAX2(util_framebuffer_get_num_samples(&pDevice->fb), 1);
++   if (pDevice->bound_rasterizer && pDevice->bound_rasterizer->handle_samples)
++      pipe->bind_rasterizer_state(pipe, samples > 1 ? pDevice->bound_rasterizer->handle_samples : pDevice->bound_rasterizer->handle);
++   pipe->set_min_samples(pipe, pDevice->bound_ps && pDevice->bound_ps->per_sample ? samples : 1);
+ }
+ 
+ 
 --- a/src/gallium/frontends/d3d10umd/Query.cpp
 +++ b/src/gallium/frontends/d3d10umd/Query.cpp
 @@ -258,6 +258,10 @@
@@ -1430,6 +1825,50 @@
  
     ASSERT(NumViewports + ClearViewports <=
            D3D10_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE);
+@@ -220,7 +220,7 @@
+    state.offset_units = (float)pRasterizerDesc->DepthBias;
+    state.offset_scale = pRasterizerDesc->SlopeScaledDepthBias;
+    state.offset_clamp = pRasterizerDesc->DepthBiasClamp;
+-   state.multisample = /* pRasterizerDesc->MultisampleEnable */ 0;
++   state.multisample = 0;
+    state.half_pixel_center = 1;
+    state.bottom_edge_rule = 0;
+    state.clip_halfz = 1;
+@@ -236,6 +236,14 @@
+    state.line_rectangular = 0;
+ 
+    pRasterizerState->handle = pipe->create_rasterizer_state(pipe, &state);
++
++   /* With several samples Direct3D 10.1 always covers them one by one; MultisampleEnable only says how lines are drawn. */
++   pRasterizerState->handle_samples = NULL;
++   if (CastDevice(hDevice)->level_10_1) {
++      state.multisample = 1;
++      state.line_smooth = 0;
++      pRasterizerState->handle_samples = pipe->create_rasterizer_state(pipe, &state);
++   }
+ }
+ 
+ 
+@@ -260,7 +268,12 @@
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    RasterizerState *pRasterizerState = CastRasterizerState(hRasterizerState);
+ 
++   Device *pDevice = CastDevice(hDevice);
++   if (pDevice->bound_rasterizer == pRasterizerState)
++      pDevice->bound_rasterizer = NULL;
+    pipe->delete_rasterizer_state(pipe, pRasterizerState->handle);
++   if (pRasterizerState->handle_samples)
++      pipe->delete_rasterizer_state(pipe, pRasterizerState->handle_samples);
+ }
+ 
+ 
+@@ -284,4 +297,6 @@
+    void *state = CastPipeRasterizerState(hRasterizerState);
+ 
+    pipe->bind_rasterizer_state(pipe, state);
++   CastDevice(hDevice)->bound_rasterizer = CastRasterizerState(hRasterizerState);
++   UpdateSamples(CastDevice(hDevice));
+ }
 --- a/src/gallium/frontends/d3d10umd/Resource.cpp
 +++ b/src/gallium/frontends/d3d10umd/Resource.cpp
 @@ -37,6 +37,7 @@
@@ -1440,7 +1879,18 @@
  
  #include "util/u_math.h"
  #include "util/u_rect.h"
-@@ -197,54 +198,11 @@
+@@ -118,8 +119,8 @@
+    if (flags & D3D10_DDI_BIND_STREAM_OUTPUT)
+       bind |= PIPE_BIND_STREAM_OUTPUT;
+ 
+-   if (flags & D3D10_DDI_BIND_PRESENT)
+-      bind |= PIPE_BIND_DISPLAY_TARGET;
++   /* D3D10_DDI_BIND_PRESENT is nothing special: the kernel driver copies such a picture to where it is seen. For nvc0 a display
++    * target is something for the display controller of a graphics card, in few formats. */
+ 
+    return bind;
+ }
+@@ -197,54 +198,14 @@
  {
     LOG_ENTRYPOINT();
  
@@ -1497,37 +1947,52 @@
 +         pCreateResource->pMipInfoList[0].TexelDepth, pCreateResource->Format, pCreateResource->Usage, pCreateResource->BindFlags,
 +         pCreateResource->MapFlags, pCreateResource->MiscFlags, pCreateResource->MipLevels, pCreateResource->ArraySize,
 +         pCreateResource->pPrimaryDesc ? ", for a screen" : "");
++   if (pCreateResource->pPrimaryDesc)
++      TRACE("   the screen: %ux%u, rotation %d, flags %x", pCreateResource->pPrimaryDesc->ModeDesc.Width, pCreateResource->pPrimaryDesc->ModeDesc.Height,
++            pCreateResource->pPrimaryDesc->ModeDesc.Rotation, pCreateResource->pPrimaryDesc->Flags);
  
     struct pipe_context *pipe = CastPipeContext(hDevice);
     struct pipe_screen *screen = pipe->screen;
-@@ -253,16 +211,14 @@
+@@ -253,16 +214,23 @@
  
     memset(pResource, 0, sizeof *pResource);
  
 -#if 0
-    if (pCreateResource->pPrimaryDesc) {
--      pCreateResource->pPrimaryDesc->DriverFlags = DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT;
+-   if (pCreateResource->pPrimaryDesc) {
++   /* A picture for the screen: the kernel driver shows it. If it cannot, the picture is copied, if the runtime can live with that.
++    * The pictures of a window that might some day be shown alone are always copied: only the desktop itself gets more.
++    * On a turned screen, a program that knows nothing of it draws upright, and what the screen gets is a turned copy: the runtime
++    * keeps a picture of its own for that, if we say that this one cannot be shown, and asks _Blt to turn it. */
++   bool primary = pCreateResource->pPrimaryDesc != NULL;
++   bool turned = primary && pCreateResource->pPrimaryDesc->ModeDesc.Rotation > DXGI_DDI_MODE_ROTATION_IDENTITY &&
++                 !(pCreateResource->pPrimaryDesc->Flags & DXGI_DDI_PRIMARY_NONPREROTATED);
++   if (primary && !(!turned && mocha_screen_shows(screen, FormatTranslate(pCreateResource->Format, false)) && pCreateResource->SampleDesc.Count <= 1 &&
++                    pCreateResource->MipLevels == 1 && pCreateResource->ArraySize == 1 &&
++                    (mocha_is_desktop() || !(pCreateResource->pPrimaryDesc->Flags & DXGI_DDI_PRIMARY_OPTIONAL)))) {
+       pCreateResource->pPrimaryDesc->DriverFlags = DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT;
 -      if (!(pCreateResource->pPrimaryDesc->DriverFlags & DXGI_DDI_PRIMARY_OPTIONAL)) {
 -         // http://msdn.microsoft.com/en-us/library/windows/hardware/ff568846.aspx
-+      /* This GPU has no screen: the picture is copied, if the runtime can live with that. */
 +      if (!(pCreateResource->pPrimaryDesc->Flags & DXGI_DDI_PRIMARY_OPTIONAL)) {
           SetError(hDevice, DXGI_DDI_ERR_UNSUPPORTED);
           return;
        }
-+      pCreateResource->pPrimaryDesc->DriverFlags = DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT;
++      primary = false;
     }
 -#endif
  
     pResource->Format = pCreateResource->Format;
     pResource->MipLevels = pCreateResource->MipLevels;
-@@ -307,10 +263,18 @@
+@@ -307,10 +275,21 @@
        }
     }
  
 +   /* What others may see belongs to the runtime's resource and says how it is laid out. */
-+   bool visible = (pCreateResource->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) || (pCreateResource->BindFlags & D3D10_DDI_BIND_PRESENT);
++   bool visible = (pCreateResource->MiscFlags & D3D10_DDI_RESOURCE_MISC_SHARED) || (pCreateResource->BindFlags & D3D10_DDI_BIND_PRESENT) ||
++                  primary;
 +   if (visible)
 +      mocha_screen_next_resource(screen, (HANDLE)hRTResource.handle, &templat);
++   if (primary)
++      mocha_screen_next_primary(screen, pCreateResource->pPrimaryDesc->VidPnSourceId);
 +   mocha_screen_may_refuse(screen, true);
     pResource->resource = screen->resource_create(screen, &templat);
 -   if (!pResource) {
@@ -1541,7 +2006,7 @@
        return;
     }
  
-@@ -418,8 +382,20 @@
+@@ -418,8 +397,20 @@
               D3D10DDI_HRESOURCE hResource,                        // IN
               D3D10DDI_HRTRESOURCE hRTResource)                    // IN
  {
@@ -1564,7 +2029,7 @@
  }
  
  
-@@ -462,6 +438,8 @@
+@@ -462,6 +453,8 @@
     }
     free(pResource->transfers);
  
@@ -1573,7 +2038,7 @@
     pipe_resource_reference(&pResource->resource, NULL);
  }
  
-@@ -519,6 +497,9 @@
+@@ -519,6 +512,9 @@
  
     assert(SubResource < pResource->NumSubResources);
  
@@ -1583,7 +2048,7 @@
     unsigned level;
     struct pipe_box box;
     subResourceBox(resource, SubResource, &level, &box);
-@@ -542,8 +523,14 @@
+@@ -542,8 +538,14 @@
                                &pResource->transfers[SubResource]);
     }
     if (!map) {
@@ -1600,9 +2065,210 @@
        return;
     }
  
+@@ -801,7 +803,119 @@
+                            UINT SrcSubResource,             // IN
+                            DXGI_FORMAT ResolveFormat)       // IN
+ {
+-   LOG_UNSUPPORTED_ENTRYPOINT();
++   LOG_ENTRYPOINT();
++
++   Device *pDevice = CastDevice(hDevice);
++   if (!CheckPredicate(pDevice)) {
++      return;
++   }
++
++   struct pipe_context *pipe = pDevice->pipe;
++   struct pipe_resource *dst = CastPipeResource(hDstResource);
++   struct pipe_resource *src = CastPipeResource(hSrcResource);
++   struct pipe_blit_info info;
++
++   memset(&info, 0, sizeof info);
++   info.dst.resource = dst;
++   info.src.resource = src;
++   subResourceBox(dst, DstSubResource, &info.dst.level, &info.dst.box);
++   subResourceBox(src, SrcSubResource, &info.src.level, &info.src.box);
++   info.dst.format = info.src.format = FormatTranslate(ResolveFormat, false);
++   info.mask = PIPE_MASK_RGBA;
++   info.filter = PIPE_TEX_FILTER_NEAREST;
++   if (info.dst.box.width != info.src.box.width || info.dst.box.height != info.src.box.height || info.dst.format == PIPE_FORMAT_NONE) {
++      DebugPrintf("%s: %dx%d to %dx%d, format %u\n", __func__, info.src.box.width, info.src.box.height, info.dst.box.width,
++                  info.dst.box.height, ResolveFormat);
++      return;
++   }
++   pipe->blit(pipe, &info);
++}
++
++
++/*
++ * ----------------------------------------------------------------------
++ *
++ * ResourceConvert, ResourceConvertRegion --
++ *
++ *    Direct3D 10.1: copies whose source and target have formats of
++ *    different families with elements of the same size. An element of a
++ *    compressed picture is a block of 4x4, and that is one pixel of the
++ *    other picture.
++ *
++ * ----------------------------------------------------------------------
++ */
++
++static void
++ConvertRegion(struct pipe_context *pipe, struct pipe_resource *dst, unsigned dst_level, unsigned x, unsigned y, unsigned z,
++              struct pipe_resource *src, unsigned src_level, const struct pipe_box *box)
++{
++   if (util_format_get_blocksizebits(src->format) != util_format_get_blocksizebits(dst->format) ||
++       MAX2(src->nr_samples, 1) != MAX2(dst->nr_samples, 1)) {
++      DebugPrintf("%s: %s cannot become %s\n", __func__, util_format_name(src->format), util_format_name(dst->format));
++      return;
++   }
++   pipe->resource_copy_region(pipe, dst, dst_level, x, y, z, src, src_level, box);
++}
++
++void APIENTRY
++ResourceConvert(D3D10DDI_HDEVICE hDevice,          // IN
++                D3D10DDI_HRESOURCE hDstResource,   // IN
++                D3D10DDI_HRESOURCE hSrcResource)   // IN
++{
++   LOG_ENTRYPOINT();
++
++   Device *pDevice = CastDevice(hDevice);
++   if (!CheckPredicate(pDevice)) {
++      return;
++   }
++
++   Resource *pDstResource = CastResource(hDstResource);
++   Resource *pSrcResource = CastResource(hSrcResource);
++
++   for (UINT i = 0; i < MIN2(pDstResource->NumSubResources, pSrcResource->NumSubResources); ++i) {
++      struct pipe_box src_box, dst_box;
++      unsigned src_level, dst_level;
++
++      subResourceBox(pSrcResource->resource, i, &src_level, &src_box);
++      subResourceBox(pDstResource->resource, i, &dst_level, &dst_box);
++      ConvertRegion(pDevice->pipe, pDstResource->resource, dst_level, 0, 0, dst_box.z, pSrcResource->resource, src_level, &src_box);
++   }
++}
++
++void APIENTRY
++ResourceConvertRegion(D3D10DDI_HDEVICE hDevice,                // IN
++                      D3D10DDI_HRESOURCE hDstResource,         // IN
++                      UINT DstSubResource,                     // IN
++                      UINT DstX,                               // IN
++                      UINT DstY,                               // IN
++                      UINT DstZ,                               // IN
++                      D3D10DDI_HRESOURCE hSrcResource,         // IN
++                      UINT SrcSubResource,                     // IN
++                      __in_opt const D3D10_DDI_BOX *pSrcBox)   // IN (optional)
++{
++   LOG_ENTRYPOINT();
++
++   Device *pDevice = CastDevice(hDevice);
++   if (!CheckPredicate(pDevice)) {
++      return;
++   }
++
++   struct pipe_resource *dst = CastPipeResource(hDstResource);
++   struct pipe_resource *src = CastPipeResource(hSrcResource);
++   struct pipe_box box, dst_box;
++   unsigned src_level, dst_level;
++
++   subResourceBox(dst, DstSubResource, &dst_level, &dst_box);
++   subResourceBox(src, SrcSubResource, &src_level, &box);
++   if (pSrcBox) {
++      box.x = pSrcBox->left;
++      box.y = pSrcBox->top;
++      box.z += pSrcBox->front;
++      box.width  = pSrcBox->right  - pSrcBox->left;
++      box.height = pSrcBox->bottom - pSrcBox->top;
++      box.depth  = pSrcBox->back   - pSrcBox->front;
++   }
++   ConvertRegion(pDevice->pipe, dst, dst_level, DstX, DstY, DstZ + dst_box.z, src, src_level, &box);
+ }
+ 
+ 
+--- a/src/gallium/frontends/d3d10umd/Resource.h
++++ b/src/gallium/frontends/d3d10umd/Resource.h
+@@ -67,6 +67,14 @@
+ void APIENTRY ResourceCopy(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDstResource,
+                   D3D10DDI_HRESOURCE hSrcResource);
+ 
++void APIENTRY ResourceConvert(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDstResource,
++                              D3D10DDI_HRESOURCE hSrcResource);
++
++void APIENTRY ResourceConvertRegion(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hDstResource,
++                                    UINT DstSubResource, UINT DstX, UINT DstY, UINT DstZ,
++                                    D3D10DDI_HRESOURCE hSrcResource, UINT SrcSubResource,
++                                    __in_opt const D3D10_DDI_BOX *pSrcBox);
++
+ void APIENTRY ResourceCopyRegion(D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource,
+                         UINT DstSubResource, UINT DstX, UINT DstY, UINT DstZ,
+                         D3D10DDI_HRESOURCE hSrcResource, UINT SrcSubResource,
 --- a/src/gallium/frontends/d3d10umd/Shader.cpp
 +++ b/src/gallium/frontends/d3d10umd/Shader.cpp
-@@ -236,7 +236,8 @@
+@@ -210,6 +210,54 @@
+ }
+ 
+ 
++struct pipe_sampler_view *
++CurrentView(ShaderResourceView *pSRView)
++{
++   struct pipe_sampler_view *old = pSRView->handle;
++
++   if (old && old->texture != pSRView->resource->resource) {
++      pSRView->handle = old->context->create_sampler_view(old->context, pSRView->resource->resource, old);
++      pipe_sampler_view_reference(&old, NULL);
++   }
++   return pSRView->handle;
++}
++
++
++static void
++BindViews(Device *pDevice, enum pipe_shader_type shader_type)
++{
++   struct pipe_context *pipe = pDevice->pipe;
++   struct pipe_sampler_view **sampler_views = pDevice->sampler_views[shader_type];
++   unsigned count = PIPE_MAX_SAMPLERS;
++
++   while (count && !sampler_views[count - 1])
++      count--;
++   pipe->set_sampler_views(pipe, shader_type, 0, count,
++                           0, false, sampler_views);
++}
++
++
++/* One view may be bound in several places. So first all of them get their new pictures, and nobody looks at the old ones. */
++void
++RenewViews(Device *pDevice)
++{
++   for (unsigned type = 0; type < PIPE_SHADER_TYPES; ++type) {
++      bool changed = false;
++
++      for (unsigned i = 0; i < PIPE_MAX_SAMPLERS; ++i) {
++         ShaderResourceView *pSRView = pDevice->views[type][i];
++
++         if (pSRView && CurrentView(pSRView) != pDevice->sampler_views[type][i]) {
++            pDevice->sampler_views[type][i] = pSRView->handle;
++            changed = true;
++         }
++      }
++      if (changed)
++         BindViews(pDevice, (enum pipe_shader_type)type);
++   }
++}
++
++
+ /*
+  * ----------------------------------------------------------------------
+  *
+@@ -228,7 +276,6 @@
+                    const D3D10DDI_HSHADERRESOURCEVIEW *phShaderResourceViews)  // IN
+ {
+    Device *pDevice = CastDevice(hDevice);
+-   struct pipe_context *pipe = pDevice->pipe;
+ 
+    assert(Offset + NumViews <= D3D10_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT);
+ 
+@@ -236,8 +283,10 @@
     for (UINT i = 0; i < NumViews; i++) {
        struct pipe_sampler_view *sampler_view =
              CastPipeShaderResourceView(phShaderResourceViews[i]);
@@ -1610,9 +2276,11 @@
 +      /* nvc0 has room for as many pictures as samplers and no more */
 +      if (Offset + i < PIPE_MAX_SAMPLERS) {
           sampler_views[Offset + i] = sampler_view;
++         pDevice->views[shader_type][Offset + i] = CastShaderResourceView(phShaderResourceViews[i]);
        } else {
           if (sampler_view) {
-@@ -246,11 +247,10 @@
+             LOG_UNSUPPORTED(true);
+@@ -246,12 +295,7 @@
        }
     }
  
@@ -1621,13 +2289,189 @@
 -    * probably think about not updating all always... It should just work.
 -    */
 -   pipe->set_sampler_views(pipe, shader_type, 0, PIPE_MAX_SHADER_SAMPLER_VIEWS,
-+   unsigned count = PIPE_MAX_SAMPLERS;
-+   while (count && !sampler_views[count - 1])
-+      count--;
-+   pipe->set_sampler_views(pipe, shader_type, 0, count,
-                            0, false, sampler_views);
+-                           0, false, sampler_views);
++   BindViews(pDevice, shader_type);
  }
  
+ 
+@@ -298,6 +342,8 @@
+    struct pipe_context *pipe = CastPipeContext(hDevice);
+    Shader *pShader = CastShader(hShader);
+ 
++   if (CastDevice(hDevice)->bound_ps == pShader)
++      CastDevice(hDevice)->bound_ps = NULL;
+    if (pShader->handle) {
+       switch (pShader->type) {
+       case PIPE_SHADER_FRAGMENT:
+@@ -1002,6 +1048,7 @@
+    memset(&pShader->state, 0, sizeof pShader->state);
+    pShader->state.tokens = Shader_tgsi_translate(pShaderCode,
+                                                  pShader->output_mapping);
++   pShader->per_sample = CastDevice(hDevice)->level_10_1 && Shader_runs_per_sample(pShaderCode);
+ 
+    pShader->handle = pipe->create_fs_state(pipe, &pShader->state);
+ 
+@@ -1034,6 +1081,8 @@
+    }
+ 
+    pipe->bind_fs_state(pipe, state);
++   pDevice->bound_ps = CastShader(hShader);
++   UpdateSamples(pDevice);
+ }
+ 
+ 
+@@ -1229,6 +1278,10 @@
+    case D3D10DDIRESOURCE_TEXTURE2D:
+       desc.u.tex.first_level = pCreateSRView->Tex2D.MostDetailedMip;
+       desc.u.tex.last_level = pCreateSRView->Tex2D.MipLevels - 1 + desc.u.tex.first_level;
++      if (resource->nr_samples > 1)
++         desc.u.tex.first_level = desc.u.tex.last_level = 0;
++      if (resource->target == PIPE_TEXTURE_CUBE || resource->target == PIPE_TEXTURE_CUBE_ARRAY)
++         desc.target = PIPE_TEXTURE_2D_ARRAY;         /* its sides one by one */
+       desc.u.tex.first_layer = pCreateSRView->Tex2D.FirstArraySlice;
+       desc.u.tex.last_layer = pCreateSRView->Tex2D.ArraySize - 1 + desc.u.tex.first_layer;
+       assert(pCreateSRView->Tex2D.MipLevels != 0 && pCreateSRView->Tex2D.MipLevels != (UINT)-1);
+@@ -1251,6 +1304,7 @@
+       return;
+    }
+ 
++   pSRView->resource = CastResource(pCreateSRView->hDrvResource);
+    pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);
+ }
+ 
+@@ -1309,6 +1363,10 @@
+    case D3D10DDIRESOURCE_TEXTURE2D:
+       desc.u.tex.first_level = pCreateSRView->Tex2D.MostDetailedMip;
+       desc.u.tex.last_level = pCreateSRView->Tex2D.MipLevels - 1 + desc.u.tex.first_level;
++      if (resource->nr_samples > 1)
++         desc.u.tex.first_level = desc.u.tex.last_level = 0;
++      if (resource->target == PIPE_TEXTURE_CUBE || resource->target == PIPE_TEXTURE_CUBE_ARRAY)
++         desc.target = PIPE_TEXTURE_2D_ARRAY;         /* its sides one by one */
+       desc.u.tex.first_layer = pCreateSRView->Tex2D.FirstArraySlice;
+       desc.u.tex.last_layer = pCreateSRView->Tex2D.ArraySize - 1 + desc.u.tex.first_layer;
+       assert(pCreateSRView->Tex2D.MipLevels != 0 && pCreateSRView->Tex2D.MipLevels != (UINT)-1);
+@@ -1326,6 +1384,7 @@
+       desc.u.tex.first_layer = pCreateSRView->TexCube.First2DArrayFace;
+       desc.u.tex.last_layer = 6*pCreateSRView->TexCube.NumCubes - 1 +
+                               pCreateSRView->TexCube.First2DArrayFace;
++      desc.target = pCreateSRView->TexCube.NumCubes > 1 ? PIPE_TEXTURE_CUBE_ARRAY : PIPE_TEXTURE_CUBE;
+       assert(pCreateSRView->TexCube.MipLevels != 0 && pCreateSRView->TexCube.MipLevels != (UINT)-1);
+       break;
+    default:
+@@ -1333,6 +1392,7 @@
+       return;
+    }
+ 
++   pSRView->resource = CastResource(pCreateSRView->hDrvResource);
+    pSRView->handle = pipe->create_sampler_view(pipe, resource, &desc);
+ }
+ 
+@@ -1356,8 +1416,17 @@
+ {
+    LOG_ENTRYPOINT();
+ 
++   Device *pDevice = CastDevice(hDevice);
+    ShaderResourceView *pSRView = CastShaderResourceView(hShaderResourceView);
+ 
++   for (unsigned type = 0; type < PIPE_SHADER_TYPES; ++type) {
++      for (unsigned i = 0; i < PIPE_MAX_SAMPLERS; ++i) {
++         if (pDevice->views[type][i] == pSRView) {
++            pDevice->views[type][i] = NULL;
++            pDevice->sampler_views[type][i] = NULL;
++         }
++      }
++   }
+    pipe_sampler_view_reference(&pSRView->handle, NULL);
+ }
+ 
+--- a/src/gallium/frontends/d3d10umd/ShaderParse.c
++++ b/src/gallium/frontends/d3d10umd/ShaderParse.c
+@@ -177,10 +177,10 @@
+    {_(D3D10_SB_OPCODE_DCL_INDEXABLE_TEMP),               0, 0, OP_DCL},
+    {_(D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS),                 0, 0, OP_DCL},
+    {_(D3D10_SB_OPCODE_RESERVED0),                        0, 0, OP_NOT_DONE},
+-   {_(D3D10_1_SB_OPCODE_LOD),                            0, 0, OP_NOT_DONE},
+-   {_(D3D10_1_SB_OPCODE_GATHER4),                        0, 0, OP_NOT_DONE},
+-   {_(D3D10_1_SB_OPCODE_SAMPLE_POS),                     0, 0, OP_NOT_DONE},
+-   {_(D3D10_1_SB_OPCODE_SAMPLE_INFO),                    0, 0, OP_NOT_DONE}
++   {_(D3D10_1_SB_OPCODE_LOD),                            1, 3, 0},
++   {_(D3D10_1_SB_OPCODE_GATHER4),                        1, 3, 0},
++   {_(D3D10_1_SB_OPCODE_SAMPLE_POS),                     1, 2, 0},
++   {_(D3D10_1_SB_OPCODE_SAMPLE_INFO),                    1, 1, 0}
+ };
+ 
+ #undef _
+@@ -345,6 +345,9 @@
+    case D3D10_SB_OPCODE_DCL_INPUT_PS_SIV:
+       opcode->specific.dcl_in_ps_interp = DECODE_D3D10_SB_INPUT_INTERPOLATION_MODE(*curr);
+       break;
++   case D3D10_1_SB_OPCODE_SAMPLE_INFO:
++      opcode->specific.sampleinfo_ret_type = DECODE_D3D10_SB_INSTRUCTION_RETURN_TYPE(*curr);
++      break;
+    case D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS:
+       opcode->specific.global_flags.refactoring_allowed = DECODE_D3D10_SB_GLOBAL_FLAGS(*curr) ? 1 : 0;
+       break;
+@@ -495,6 +498,7 @@
+           */
+          assert(num_components == D3D10_SB_OPERAND_0_COMPONENT);
+          assert(DECODE_D3D10_SB_OPERAND_TYPE(*curr) == D3D10_SB_OPERAND_TYPE_SAMPLER ||
++                DECODE_D3D10_SB_OPERAND_TYPE(*curr) == D3D10_SB_OPERAND_TYPE_RASTERIZER ||
+                 DECODE_D3D10_SB_OPERAND_TYPE(*curr) == D3D10_SB_OPERAND_TYPE_LABEL);
+ 
+          opcode->src[i].swizzle[0] = D3D10_SB_4_COMPONENT_X;
+@@ -608,3 +612,31 @@
+       }
+    }
+ }
++
++bool
++Shader_runs_per_sample(const unsigned *code)
++{
++   struct Shader_parser parser;
++   struct Shader_opcode opcode;
++   bool yes = false;
++
++   Shader_parse_init(&parser, code);
++   if (parser.header.type != D3D10_SB_PIXEL_SHADER)
++      return false;
++   while (Shader_parse_opcode(&parser, &opcode)) {
++      switch (opcode.type) {
++      case D3D10_SB_OPCODE_DCL_INPUT_PS_SGV:
++         yes |= opcode.dcl_siv_name == D3D10_SB_NAME_SAMPLE_INDEX;
++         break;
++      case D3D10_SB_OPCODE_DCL_INPUT_PS:
++      case D3D10_SB_OPCODE_DCL_INPUT_PS_SIV:
++         yes |= opcode.specific.dcl_in_ps_interp == D3D10_SB_INTERPOLATION_LINEAR_SAMPLE ||
++                opcode.specific.dcl_in_ps_interp == D3D10_SB_INTERPOLATION_LINEAR_NOPERSPECTIVE_SAMPLE;
++         break;
++      default:
++         break;
++      }
++      Shader_opcode_free(&opcode);
++   }
++   return yes;
++}
+--- a/src/gallium/frontends/d3d10umd/ShaderParse.h
++++ b/src/gallium/frontends/d3d10umd/ShaderParse.h
+@@ -129,6 +129,7 @@
+       D3D10_SB_PRIMITIVE dcl_gs_input_primitive;
+       D3D10_SB_INSTRUCTION_TEST_BOOLEAN test_boolean;
+       D3D10_SB_RESINFO_INSTRUCTION_RETURN_TYPE resinfo_ret_type;
++      D3D10_SB_INSTRUCTION_RETURN_TYPE sampleinfo_ret_type;
+       unsigned dcl_max_output_vertex_count;
+       unsigned dcl_num_temps;
+       struct dx10_indexable_temp dcl_indexable_temp;
+@@ -172,6 +173,10 @@
+ Shader_tgsi_translate(const unsigned *code,
+                       unsigned *output_mapping);
+ 
++/* Whether a pixel shader wants to run once for each sample. */
++bool
++Shader_runs_per_sample(const unsigned *code);
++
+ 
+ #ifdef __cplusplus
+ }
 --- a/src/gallium/frontends/d3d10umd/ShaderTGSI.c
 +++ b/src/gallium/frontends/d3d10umd/ShaderTGSI.c
 @@ -36,6 +36,7 @@
@@ -1638,7 +2482,30 @@
  #include "util/u_memory.h"
  
  #include "ShaderDump.h"
-@@ -234,6 +235,8 @@
+@@ -171,10 +172,10 @@
+    {D3D10_SB_OPCODE_DCL_INDEXABLE_TEMP,               OF_FLOAT, TGSI_EXPAND},
+    {D3D10_SB_OPCODE_DCL_GLOBAL_FLAGS,                 OF_FLOAT, TGSI_LOG_UNSUPPORTED},
+    {D3D10_SB_OPCODE_RESERVED0,                        OF_FLOAT, TGSI_LOG_UNSUPPORTED},
+-   {D3D10_1_SB_OPCODE_LOD,                            OF_FLOAT, TGSI_LOG_UNSUPPORTED},
+-   {D3D10_1_SB_OPCODE_GATHER4,                        OF_FLOAT, TGSI_LOG_UNSUPPORTED},
+-   {D3D10_1_SB_OPCODE_SAMPLE_POS,                     OF_FLOAT, TGSI_LOG_UNSUPPORTED},
+-   {D3D10_1_SB_OPCODE_SAMPLE_INFO,                    OF_FLOAT, TGSI_LOG_UNSUPPORTED}
++   {D3D10_1_SB_OPCODE_LOD,                            OF_FLOAT, TGSI_EXPAND},
++   {D3D10_1_SB_OPCODE_GATHER4,                        OF_FLOAT, TGSI_EXPAND},
++   {D3D10_1_SB_OPCODE_SAMPLE_POS,                     OF_FLOAT, TGSI_EXPAND},
++   {D3D10_1_SB_OPCODE_SAMPLE_INFO,                    OF_FLOAT, TGSI_EXPAND}
+ };
+ 
+ #define SHADER_MAX_TEMPS 4096
+@@ -207,6 +208,7 @@
+ 
+    struct ureg_dst temps[SHADER_MAX_TEMPS];
+    struct ureg_dst output_depth;
++   struct ureg_dst output_coverage;
+    struct Shader_resource resources[SHADER_MAX_RESOURCES];
+    struct ureg_src sv[SHADER_MAX_RESOURCES];
+    struct ureg_src samplers[SHADER_MAX_SAMPLERS];
+@@ -234,6 +236,8 @@
     } clip_distance_mapping[2], cull_distance_mapping[2];
     uint num_clip_distances_declared;
     uint num_cull_distances_declared;
@@ -1647,8 +2514,93 @@
  
     struct Shader_call *calls;
     uint num_calls;
-@@ -607,16 +610,8 @@
-                             TGSI_INTERPOLATE_CONSTANT);
+@@ -260,12 +264,10 @@
+ 
+    case D3D10_SB_INTERPOLATION_LINEAR_CENTROID:
+    case D3D10_SB_INTERPOLATION_LINEAR_SAMPLE: // DX10.1
+-      LOG_UNSUPPORTED(true);
+       return TGSI_INTERPOLATE_PERSPECTIVE;
+ 
+    case D3D10_SB_INTERPOLATION_LINEAR_NOPERSPECTIVE_CENTROID:
+    case D3D10_SB_INTERPOLATION_LINEAR_NOPERSPECTIVE_SAMPLE: // DX10.1
+-      LOG_UNSUPPORTED(true);
+       return TGSI_INTERPOLATE_LINEAR;
+    }
+ 
+@@ -273,6 +275,22 @@
+    return TGSI_INTERPOLATE_LINEAR;
+ }
+ 
++/* Where in the pixel the value is taken. */
++static enum tgsi_interpolate_loc
++translate_interpolation_place(D3D10_SB_INTERPOLATION_MODE interpolation)
++{
++   switch (interpolation) {
++   case D3D10_SB_INTERPOLATION_LINEAR_CENTROID:
++   case D3D10_SB_INTERPOLATION_LINEAR_NOPERSPECTIVE_CENTROID:
++      return TGSI_INTERPOLATE_LOC_CENTROID;
++   case D3D10_SB_INTERPOLATION_LINEAR_SAMPLE:
++   case D3D10_SB_INTERPOLATION_LINEAR_NOPERSPECTIVE_SAMPLE:
++      return TGSI_INTERPOLATE_LOC_SAMPLE;
++   default:
++      return TGSI_INTERPOLATE_LOC_CENTER;
++   }
++}
++
+ static uint
+ translate_system_name(D3D10_SB_NAME name)
+ {
+@@ -298,8 +316,7 @@
+    case D3D10_SB_NAME_IS_FRONT_FACE:
+       return TGSI_SEMANTIC_FACE;
+    case D3D10_SB_NAME_SAMPLE_INDEX:
+-      LOG_UNSUPPORTED(true);
+-      return TGSI_SEMANTIC_GENERIC;
++      return TGSI_SEMANTIC_SAMPLEID;
+    }
+ 
+    assert(0);
+@@ -408,6 +425,7 @@
+    case D3D10_SB_NAME_VIEWPORT_ARRAY_INDEX:
+    case D3D10_SB_NAME_RENDER_TARGET_ARRAY_INDEX:
+    case D3D10_SB_NAME_IS_FRONT_FACE:
++   case D3D10_SB_NAME_SAMPLE_INDEX:
+       return ureg_scalar(src, TGSI_SWIZZLE_X);
+    default: {
+       const struct swizzle_mapping *swizzle =
+@@ -573,10 +591,12 @@
+    assert(dst->base.index_dim == 1);
+    assert(dst->base.index[0].imm < SHADER_MAX_INPUTS);
+ 
+-   reg = ureg_DECL_fs_input(ureg,
+-                            TGSI_SEMANTIC_GENERIC,
+-                            dst->base.index[0].imm,
+-                            translate_interpolation(dcl_in_ps_interp));
++   reg = ureg_DECL_fs_input_centroid(ureg,
++                                     TGSI_SEMANTIC_GENERIC,
++                                     dst->base.index[0].imm,
++                                     translate_interpolation(dcl_in_ps_interp),
++                                     translate_interpolation_place(dcl_in_ps_interp),
++                                     0, 1);
+ 
+    dcl_base_input(sx, ureg, dst, reg, dst->base.index[0].imm,
+                   D3D10_SB_NAME_UNDEFINED);
+@@ -601,22 +621,18 @@
+                     TGSI_FS_COORD_PIXEL_CENTER_HALF_INTEGER);
+    }
+ 
+-   reg = ureg_DECL_fs_input(ureg,
+-                            translate_system_name(dcl_siv_name),
+-                            0,
+-                            TGSI_INTERPOLATE_CONSTANT);
++   if (dcl_siv_name == D3D10_SB_NAME_SAMPLE_INDEX) {
++      reg = ureg_scalar(ureg_DECL_system_value(ureg, TGSI_SEMANTIC_SAMPLEID, 0), TGSI_SWIZZLE_X);
++   } else {
++      reg = ureg_DECL_fs_input(ureg,
++                               translate_system_name(dcl_siv_name),
++                               0,
++                               TGSI_INTERPOLATE_CONSTANT);
++   }
  
     if (dcl_siv_name == D3D10_SB_NAME_IS_FRONT_FACE) {
 -      /* We need to map gallium's front_face to the one expected
@@ -1666,7 +2618,124 @@
     }
  
     dcl_base_input(sx, ureg, dst, reg, dst->base.index[0].imm,
-@@ -2047,13 +2042,18 @@
+@@ -750,6 +766,12 @@
+       reg = sx->output_depth;
+       break;
+ 
++   case D3D10_SB_OPERAND_TYPE_OUTPUT_COVERAGE_MASK:
++      assert(operand->index_dim == 0);
++
++      reg = sx->output_coverage;
++      break;
++
+    case D3D10_SB_OPERAND_TYPE_INPUT_PRIMITIVEID:
+       assert(operand->index_dim == 0);
+ 
+@@ -767,7 +789,6 @@
+    case D3D10_SB_OPERAND_TYPE_LABEL:
+    case D3D10_SB_OPERAND_TYPE_NULL:
+    case D3D10_SB_OPERAND_TYPE_RASTERIZER:
+-   case D3D10_SB_OPERAND_TYPE_OUTPUT_COVERAGE_MASK:
+       /* XXX: Translate more operands types.
+        */
+       LOG_UNSUPPORTED(true);
+@@ -1116,6 +1137,7 @@
+    case TGSI_TEXTURE_2D:
+    case TGSI_TEXTURE_2D_MSAA:
+    case TGSI_TEXTURE_CUBE:
++   case TGSI_TEXTURE_CUBE_ARRAY:
+    case TGSI_TEXTURE_2D_ARRAY:
+    case TGSI_TEXTURE_2D_ARRAY_MSAA:
+       return 2;
+@@ -1386,10 +1408,71 @@
+       }
+          break;
+ 
+-      case D3D10_SB_OPCODE_LD_MS:
+-         /* XXX: We don't support multi-sampling yet, but we need to parse
+-          * this opcode regardless, so we just ignore sample index operand
+-          * for now */
++      case D3D10_SB_OPCODE_LD_MS: {
++         struct ureg_src srcreg[3];
++         srcreg[0] = translate_src_operand(&sx, &opcode.src[0], OF_INT);
++         srcreg[1] = translate_src_operand(&sx, &opcode.src[1], OF_INT);
++         srcreg[2] = translate_src_operand(&sx, &opcode.src[2], OF_INT);
++
++         sample_ureg_emit(ureg, TGSI_OPCODE_SAMPLE_I_MS, 3, &opcode,
++                          translate_dst_operand(&sx, &opcode.dst[0],
++                                                opcode.saturate),
++                          srcreg);
++         break;
++      }
++
++      case D3D10_1_SB_OPCODE_LOD:
++      case D3D10_1_SB_OPCODE_GATHER4: {
++         struct ureg_src srcreg[3];
++         srcreg[0] = translate_src_operand(&sx, &opcode.src[0], OF_FLOAT);
++         srcreg[1] = translate_src_operand(&sx, &opcode.src[1], OF_UINT);
++         srcreg[2] = translate_src_operand(&sx, &opcode.src[2], OF_UINT);
++
++         sample_ureg_emit(ureg,
++                          opcode.type == D3D10_1_SB_OPCODE_LOD ? TGSI_OPCODE_LOD : TGSI_OPCODE_GATHER4,
++                          3, &opcode,
++                          translate_dst_operand(&sx, &opcode.dst[0],
++                                                opcode.saturate),
++                          srcreg);
++         break;
++      }
++
++      case D3D10_1_SB_OPCODE_SAMPLE_POS:
++      case D3D10_1_SB_OPCODE_SAMPLE_INFO: {
++         struct ureg_dst r0 = ureg_DECL_temporary(ureg);
++         struct ureg_src what, all;
++
++         /* A number in place of a picture stands for the targets that are drawn into. */
++         if (opcode.src[0].base.type == D3D10_SB_OPERAND_TYPE_RASTERIZER) {
++            what = ureg_imm1u(ureg, 0);
++         } else {
++            what = translate_src_operand(&sx, &opcode.src[0], OF_UINT);
++            what.SwizzleX = TGSI_SWIZZLE_X;
++            what.SwizzleY = TGSI_SWIZZLE_Y;
++            what.SwizzleZ = TGSI_SWIZZLE_Z;
++            what.SwizzleW = TGSI_SWIZZLE_W;
++         }
++         if (opcode.type == D3D10_1_SB_OPCODE_SAMPLE_POS) {
++            struct ureg_src srcreg[2];
++            srcreg[0] = what;
++            srcreg[1] = translate_src_operand(&sx, &opcode.src[1], OF_UINT);
++            ureg_insn(ureg, TGSI_OPCODE_SAMPLE_POS, &r0, 1, srcreg, 2, 0);
++         } else {
++            ureg_SAMPLE_INFO(ureg, r0, what, ureg_imm1u(ureg, 0));
++         }
++         all = ureg_swizzle(ureg_src(r0),
++                            opcode.src[0].swizzle[0], opcode.src[0].swizzle[1],
++                            opcode.src[0].swizzle[2], opcode.src[0].swizzle[3]);
++         if (opcode.type == D3D10_1_SB_OPCODE_SAMPLE_INFO &&
++             opcode.specific.sampleinfo_ret_type == D3D10_SB_INSTRUCTION_RETURN_FLOAT) {
++            ureg_U2F(ureg, translate_dst_operand(&sx, &opcode.dst[0], opcode.saturate), all);
++         } else {
++            ureg_MOV(ureg, translate_dst_operand(&sx, &opcode.dst[0], opcode.saturate), all);
++         }
++         ureg_release_temporary(ureg, r0);
++         break;
++      }
++
+       case D3D10_SB_OPCODE_LD:
+          if (st_debug & ST_DEBUG_OLD_TEX_OPS) {
+             unsigned resource = opcode.src[1].base.index[0].imm;
+@@ -1994,6 +2077,11 @@
+ 
+                sx.output_depth = ureg_DECL_output_masked(ureg, TGSI_SEMANTIC_POSITION, 0, TGSI_WRITEMASK_Z, 0, 1);
+                sx.output_depth = ureg_writemask(sx.output_depth, TGSI_WRITEMASK_Z);
++            } else if (opcode.dst[0].base.type == D3D10_SB_OPERAND_TYPE_OUTPUT_COVERAGE_MASK) {
++               /* Which samples of the pixel are written. */
++               assert(opcode.dst[0].base.index_dim == 0);
++
++               sx.output_coverage = ureg_DECL_output_masked(ureg, TGSI_SEMANTIC_SAMPLEMASK, 0, TGSI_WRITEMASK_X, 0, 1);
+             } else {
+                /* Color outputs. */
+                assert(opcode.dst[0].base.index_dim == 1);
+@@ -2047,13 +2135,18 @@
              sx.clip_distance_mapping[numcliporcull].tgsi = numcliporcull;
              if (opcode.dcl_siv_name == D3D10_SB_NAME_CLIP_DISTANCE) {
                 ++sx.num_clip_distances_declared;
@@ -1687,7 +2756,7 @@
              }
           } else if (0 && opcode.dcl_siv_name == D3D10_SB_NAME_CULL_DISTANCE) {
              sx.cull_distance_mapping[sx.num_cull_distances_declared].d3d =
-@@ -2112,8 +2112,8 @@
+@@ -2112,8 +2205,8 @@
           {
              uint i;
  
@@ -1698,7 +2767,7 @@
  
              assert(opcode.specific.dcl_indexable_temp.index <
                     SHADER_MAX_INDEXABLE_TEMPS);
-@@ -2124,7 +2124,7 @@
+@@ -2124,7 +2217,7 @@
                 sx.declared_temps;
  
              for (i = 0; i < opcode.specific.dcl_indexable_temp.count; i++) {
@@ -1709,36 +2778,67 @@
           }
 --- a/src/gallium/frontends/d3d10umd/State.h
 +++ b/src/gallium/frontends/d3d10umd/State.h
-@@ -39,10 +39,12 @@
- #define SUPPORT_D3D10_1 0
- #define SUPPORT_D3D11 0
+@@ -35,14 +35,13 @@
+ #include "util/u_hash_table.h"
+ #include "cso_cache/cso_context.h"
  
+-#define SUPPORT_MSAA 0
+-#define SUPPORT_D3D10_1 0
+-#define SUPPORT_D3D11 0
 +#include "mocha_winsys.h"
-+
+ 
  
  struct Adapter
  {
 -   struct pipe_screen *screen;
 +   MOCHA_GPU_ADAPTER info;
++   bool level_10_1;                 /* what this program may have */
  };
  
  
-@@ -66,12 +68,14 @@
+@@ -59,6 +58,7 @@
+    struct pipe_shader_state state;
+    unsigned output_mapping[PIPE_MAX_SHADER_OUTPUTS];
+    bool output_resolved;
++   bool per_sample;                 /* runs once for each sample, not for each pixel */
+ };
+ 
+ struct Query;
+@@ -66,18 +66,24 @@
  
  struct Device
  {
 +   struct pipe_screen *screen;
     struct pipe_context *pipe;
  
++   bool level_10_1;                 /* with several samples per pixel, among other things */
++
     struct cso_context *cso;
     struct pipe_framebuffer_state fb;
++   struct RenderTargetView *targets[PIPE_MAX_COLOR_BUFS];
     struct pipe_vertex_buffer vertex_buffers[PIPE_MAX_ATTRIBS];
     unsigned vertex_strides[PIPE_MAX_ATTRIBS];
 +   struct pipe_resource *no_vertices;
     struct pipe_resource *index_buffer;
     unsigned restart_index;
     unsigned index_size;
-@@ -147,6 +151,8 @@
+    unsigned ib_offset;
+    void *samplers[PIPE_SHADER_TYPES][PIPE_MAX_SAMPLERS];
+    struct pipe_sampler_view *sampler_views[PIPE_SHADER_TYPES][PIPE_MAX_SHADER_SAMPLER_VIEWS];
++   struct ShaderResourceView *views[PIPE_SHADER_TYPES][PIPE_MAX_SAMPLERS];
+ 
+    void *empty_fs;
+    void *empty_vs;
+@@ -88,6 +94,8 @@
+    struct pipe_stream_output_target *draw_so_target;
+    Shader *bound_empty_gs;
+    Shader *bound_vs;
++   Shader *bound_ps;
++   struct RasterizerState *bound_rasterizer;
+ 
+    unsigned max_dual_source_render_targets;
+ 
+@@ -147,6 +155,8 @@
  {
     if (FAILED(hr)) {
        Device *pDevice = CastDevice(hDevice);
@@ -1747,6 +2847,77 @@
        pDevice->UMCallbacks.pfnSetErrorCb(pDevice->hRTCoreLayer, hr);
     }
  }
+@@ -207,6 +217,7 @@
+ 
+ struct RenderTargetView
+ {
++   struct Resource *resource;       /* whose picture may change: _RotateResourceIdentities() */
+    struct pipe_surface *surface;
+    D3D10DDI_HRTRENDERTARGETVIEW hRTRenderTargetView;
+ };
+@@ -219,11 +230,14 @@
+ }
+ 
+ 
++/* The view as it is now: made again if its resource has got another picture. */
++struct pipe_surface *CurrentSurface(RenderTargetView *pRTView);
++
+ static inline struct pipe_surface *
+ CastPipeRenderTargetView(D3D10DDI_HRENDERTARGETVIEW hRenderTargetView)
+ {
+    RenderTargetView *pRenderTargetView = CastRenderTargetView(hRenderTargetView);
+-   return pRenderTargetView ? pRenderTargetView->surface : NULL;
++   return pRenderTargetView ? CurrentSurface(pRenderTargetView) : NULL;
+ }
+ 
+ 
+@@ -294,6 +308,7 @@
+ struct RasterizerState
+ {
+    void *handle;
++   void *handle_samples;            /* the same for targets with several samples, or NULL */
+ };
+ 
+ 
+@@ -312,6 +327,9 @@
+ }
+ 
+ 
++/* What depends on the number of samples of the targets. */
++void UpdateSamples(Device *pDevice);
++
+ static inline Shader *
+ CastShader(D3D10DDI_HSHADER hShader)
+ {
+@@ -362,6 +380,7 @@
+ 
+ struct ShaderResourceView
+ {
++   struct Resource *resource;
+    struct pipe_sampler_view *handle;
+ };
+ 
+@@ -373,13 +392,19 @@
+ }
+ 
+ 
++struct pipe_sampler_view *CurrentView(ShaderResourceView *pSRView);
++
+ static inline struct pipe_sampler_view *
+ CastPipeShaderResourceView(D3D10DDI_HSHADERRESOURCEVIEW hShaderResourceView)
+ {
+    ShaderResourceView *pSRView = CastShaderResourceView(hShaderResourceView);
+-   return pSRView ? pSRView->handle : NULL;
++   return pSRView ? CurrentView(pSRView) : NULL;
+ }
+ 
++/* Some resources have got other pictures: what is bound of them is bound again. */
++void RenewTargets(struct Device *pDevice);
++void RenewViews(struct Device *pDevice);
++
+ 
+ struct Query
+ {
 --- a/src/nouveau/codegen/nv50_ir_from_nir.cpp
 +++ b/src/nouveau/codegen/nv50_ir_from_nir.cpp
 @@ -35,6 +35,7 @@
@@ -1757,6 +2928,34 @@
  #include <cstring>
  #include <list>
  #include <vector>
+@@ -1014,8 +1015,12 @@
+             info_out->numPatchConstants = MAX2(info_out->numPatchConstants, index + slots);
+          break;
+       case Program::TYPE_VERTEX:
+-         if (slot >= VERT_ATTRIB_GENERIC0 && slot < VERT_ATTRIB_GENERIC0 + VERT_ATTRIB_GENERIC_MAX)
+-            slot = VERT_ATTRIB_GENERIC0 + vary;
++         /* Direct3D 10.1 has 32 of them, more than there are names here: the edge flag is behind the 16th */
++         if (slot >= VERT_ATTRIB_GENERIC0) {
++            name = TGSI_SEMANTIC_GENERIC;
++            index = vary;
++            break;
++         }
+          vert_attrib_to_tgsi_semantic((gl_vert_attrib)slot, &name, &index);
+          switch (name) {
+          case TGSI_SEMANTIC_EDGEFLAG:
+@@ -2017,6 +2022,12 @@
+       loadImm(newDefs[1], mode);
+       break;
+    }
++   case nir_intrinsic_load_rasterization_samples_amd: {
++      LValues &newDefs = convert(&insn->def);
++      /* NVC0_CB_AUX_SAMPLE_COUNT */
++      mkLoad(TYPE_U32, newDefs[0], mkSymbol(FILE_MEMORY_CONST, info->io.auxCBSlot, TYPE_U32, info->io.sampleInfoBase + 0x80), NULL);
++      break;
++   }
+    case nir_intrinsic_demote:
+       mkOp(OP_DISCARD, TYPE_NONE, NULL);
+       break;
 --- a/src/nouveau/codegen/nv50_ir_lowering_nvc0.cpp
 +++ b/src/nouveau/codegen/nv50_ir_lowering_nvc0.cpp
 @@ -1325,7 +1325,9 @@

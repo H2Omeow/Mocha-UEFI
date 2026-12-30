@@ -43,6 +43,7 @@ class Thread:
         self.carry = 0
         self.stack, self.local, self.out, self.primitives = [], {}, {}, [[]]
         self.steps, self.seen = 0, set()
+        self.where = {}                                                     # inputs: the part of the dot they are taken at, 0 its middle, 1 a place that is covered
 
     def reg(self, n):
         return 0 if n == 255 else self.r[n]
@@ -358,18 +359,30 @@ class Thread:
         if hi >> 23 == 0xe9:                                                 # a value between the corners
             v = self.attribute(b(31, 11) + self.reg(b(10, 8)), None)
             flat = b(53, 2) == 2
+            if b(51, 2) > 1:
+                raise Unknown('a value at a place that the program chooses')
+            self.where[b(31, 11)] = b(51, 2)
             if b(53, 2) in (1, 3) and b(23, 8) != 255:
                 v = u32(f32(v) * f32(self.reg(b(23, 8))))
             return self.put(dst, v) if flat or not b(50, 1) else self.putf(dst, f32(v), 1)
         if op == 0x1d5:
             what = b(25, 6)
-            if what != 1:
+            if what not in (1, 2):
                 raise Unknown('question about a picture')
-            return self.place(dst, b(34, 4), self.texture({'kind': 'size', 'handle': self.handle(b(41, 8)), 'level': self.reg(b(10, 8))}))
+            return self.place(dst, b(34, 4), self.texture({'kind': 'size' if what == 1 else 'type', 'handle': self.handle(b(41, 8)), 'level': self.reg(b(10, 8))}))
         if op == 0x1dc:                                                      # wait for the pictures
             return None
         if hi >> 25 == 0x38:                                                 # 700: ld
             return self.tex('dot', b(45, 8), False)
+        if op in (0x1da, 0x1fa):                                             # which size fits: 768, 7e8
+            return self.tex('fits', b(41, 8) if op == 0x1da else None, op == 0x1fa)
+        if op == 0x1f7:
+            return self.tex('gather', None, True)
+        if op == 0x1fd:                                                      # PIXLD: something about the dot itself
+            what = 'dot', b(34, 4)
+            if what not in self.system:
+                raise Unknown(f'question {what[1]} about the dot')
+            return self.put(dst, self.system[what])
         if op in (0x1f6, 0x1f8):
             return self.tex('slopes' if op == 0x1f8 else ['tex', 'zero', 'bias', 'level'][b(44, 2)], None, True)
         if op in (0x1e8, 0x1ea):                                             # a table of the program's own
@@ -415,9 +428,9 @@ class Thread:
 
     def tex(self, kind, slot, indirect):
         b = self.b
-        if b(38, 1) or b(42, 1) or b(43, 1) and kind == 'dot':
-            raise Unknown('rows of pictures, depth or several dots each')
-        n = b(39, 2) + 1
+        if b(42, 1) or kind == 'gather' and (b(44, 1) or not indirect and b(38, 1)):
+            raise Unknown('depth, or an offset for each dot')
+        n, row = min(b(39, 2) + 1, 3), b(38, 1)
         # one after the other: four from the first register on, the rest from the second
         args = [self.reg(r + i if r != 255 else 255) for r in (b(10, 8), b(23, 8)) for i in range(4)]
         handle = args.pop(0) if indirect else self.handle(slot)
@@ -425,7 +438,16 @@ class Thread:
         shifted = {'dot': b(41, 1), 'slopes': b(54, 1)}.get(kind, b(43, 1))
         if kind == 'slopes' and shifted:
             q['offset'] = args.pop(0) >> 16
+        if row:
+            q['row'] = args.pop(0)
         q['at'], args = args[:n], args[n:]
+        if kind == 'dot' and b(43, 1):
+            q['sample'] = args.pop(0)
+        if kind == 'gather':
+            q['part'] = b(45, 2)
+            if shifted:                                                      # a byte for each way
+                v = args.pop(0)
+                q['offset'], shifted = tuple((v >> 8 * i & 255 ^ 128) - 128 for i in range(2)), 0
         if kind == 'slopes':
             q['slopes'] = args[:2 * n]
         elif kind == 'dot' and b(44, 1) or kind in ('bias', 'level'):

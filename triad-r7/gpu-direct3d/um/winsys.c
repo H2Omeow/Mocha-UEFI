@@ -1,5 +1,5 @@
 /* The functions of Mesa's src/gallium/winsys/nouveau/drm/nouveau.h, which the Linux version asks of the nouveau kernel driver,
- * on top of the Windows graphics kernel and ../../gpu-windows-driver-2 (or version 1, see mocha_screen_kernel_presents).
+ * on top of the Windows graphics kernel and ../../gpu-windows-driver-4 (or an earlier one, see mocha_screen_kernel_presents).
  *
  * Memory is made resident and mapped when it is made and stays so until it is given back, so a submission is only an address
  * and a length. The graphics kernel runs the submissions of a context in order and finishes them in order; one monitored
@@ -82,6 +82,7 @@ struct wddm {
    bool lost;                          /* nothing reaches the GPU any more; see plain() */
    bool may_refuse;                    /* the caller can live without the memory that it asks for */
    HANDLE next_resource;
+   unsigned next_primary;              /* 1 + the source on which it may be shown */
    struct picture next;
    simple_mtx_t lock;                  /* the lists of buffer objects */
    struct list_head idle, named;
@@ -484,6 +485,11 @@ static struct bo *allocate(struct wddm *w, uint64_t bytes, uint32_t kind, uint32
       else
          info.kernel.pitch = align(util_format_get_stride(info.format, info.kernel.width), 128);
    }
+   if (w->next_resource && w->next_primary && info.kernel.format) {
+      info.kernel.flags = MOCHA_GPU_ALLOC_SCREEN | (kind ? 0 : MOCHA_GPU_ALLOC_CPU);    /* the processor cannot read blocks */
+      one.Flags.Primary = 1;
+      one.VidPnSourceId = w->next_primary - 1;
+   }
    one.pPrivateDriverData = &info;
    one.PrivateDriverDataSize = w->next_resource ? sizeof(info) : sizeof(info.kernel);
    a.hResource = w->next_resource;
@@ -533,6 +539,7 @@ int nouveau_bo_new(struct nouveau_device *dev, uint32_t flags, uint32_t align, u
       }
    }
    w->next_resource = NULL;
+   w->next_primary = 0;
    if (!bo) {
       if (!w->lost || shared)
          return -ENOMEM;
@@ -1061,6 +1068,24 @@ bool mocha_screen_kernel_presents(struct pipe_screen *screen)
    return of_screen(screen)->dev.info.features & MOCHA_GPU_FEATURE_PRESENT;
 }
 
+bool mocha_screen_has_desktop(struct pipe_screen *screen)
+{
+   return of_screen(screen)->dev.info.features & MOCHA_GPU_FEATURE_DESKTOP;
+}
+
+bool mocha_screen_shows(struct pipe_screen *screen, unsigned format)
+{
+   switch (name_of(format)) {
+   case D3DDDIFMT_A8R8G8B8:
+   case D3DDDIFMT_X8R8G8B8:
+   case D3DDDIFMT_A8B8G8R8:
+   case D3DDDIFMT_X8B8G8R8:
+      return mocha_screen_has_desktop(screen);
+   default:
+      return false;
+   }
+}
+
 bool mocha_screen_lost(struct pipe_screen *screen)
 {
    passed(of_screen(screen), 0);
@@ -1076,6 +1101,7 @@ void mocha_screen_next_resource(struct pipe_screen *screen, HANDLE resource, con
    struct wddm *w = of_screen(screen);
 
    w->next_resource = resource;
+   w->next_primary = 0;
    if (resource) {
       memset(&w->next, 0, sizeof(w->next));
       w->next.kernel.width = picture->width0;
@@ -1087,6 +1113,12 @@ void mocha_screen_next_resource(struct pipe_screen *screen, HANDLE resource, con
       w->next.bind = picture->bind;
    }
 }
+
+void mocha_screen_next_primary(struct pipe_screen *screen, unsigned source) { of_screen(screen)->next_primary = source + 1; }
+
+HANDLE mocha_resource_owner(struct pipe_resource *resource) { return bo_of(nv04_resource(resource)->bo)->resource; }
+
+void mocha_resource_give(struct pipe_resource *resource, HANDLE owner) { bo_of(nv04_resource(resource)->bo)->resource = owner; }
 
 D3DKMT_HANDLE mocha_resource_allocation(struct pipe_resource *resource)
 {
