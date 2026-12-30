@@ -11,7 +11,7 @@
 | mochawifi、MochaWlan、MochaSdio | 无线 | [wifi](<../wifi>)、[wifi-ndis](<../wifi-ndis>)，之后的改动在 [triad-r7/wifi-*](<../triad-r7>)，最后一步是 [wifi-once](<../triad-r7/wifi-once>) |
 | mochasd3 | 内存卡 | [windows-desktop/sdmmc3-driver](<../windows-desktop/sdmmc3-driver>)、[sd-reset-fix](<../triad-r7/sd-reset-fix>)、[sd-speed-1](<../triad-r7/sd-speed-1>)、[sd-once-1](<../triad-r7/sd-once-1>) |
 | mochadisp | 换分辨率 | [display-modes-3](<../triad-r7/display-modes-3>) |
-| mochagpu | 显卡 | [gpu-windows-driver](<../triad-r7/gpu-windows-driver>)、[gpu-direct3d](<../triad-r7/gpu-direct3d>)；下一版 [gpu-windows-driver-2](<../triad-r7/gpu-windows-driver-2>) 还没用过 |
+| mochagpu | 显卡 | 最新：内核部分 [gpu-windows-driver-10](<../triad-r7/gpu-windows-driver-10>)，Direct3D 部分 [gpu-direct3d](<../triad-r7/gpu-direct3d>)（第十版）。测试：[gpu-speed-2](<../triad-r7/gpu-speed-2>)、[gpu-window-test-3](<../triad-r7/gpu-window-test-3>)。最早的两版：[gpu-windows-driver](<../triad-r7/gpu-windows-driver>)、[gpu-windows-driver-2](<../triad-r7/gpu-windows-driver-2>)；第 3 到第 9 版没有放进来 |
 | mochacpu | 处理器温度和频率 | [cpu-dvfs-1](<../triad-r7/cpu-dvfs-1>)；自动调频 [cpu-dvfs-2](<../triad-r7/cpu-dvfs-2>) 还没用过 |
 | SdhciEmmc | 内部存储，只能读 | [emmc-3](<../triad-r7/emmc-3>) |
 | USB 和 5 V 供电 | OTG | [usb-otg-1](<../triad-r7/usb-otg-1>)，还没用过 |

@@ -1,11 +1,14 @@
 """The other end of the driver: reads its command words as the GK20A does, and complains about everything the chip would not
-take. What moves memory is done as well: uploads, copies, clears, constants, fences. Nothing is drawn: that needs the chip.
+take. What moves memory is done as well: uploads, copies, clears, constants, fences. Of what is drawn, only pictures that are laid onto
+others are played (flat_draw): the rest needs the chip.
 
 The names of the commands are those of NVIDIA's own published headers, in Mesa's src/nouveau/headers/nvidia/classes."""
+import math
 import re
 import struct
 
 import header
+from shade import Thread, f32, u32
 
 CLASSES = {0xa297: 'cla297', 0xa0c0: 'cla0c0', 0x902d: 'cl902d', 0xa040: 'cla040', 0xa0b5: 'cla0b5'}
 HOST = 'cla06f'
@@ -56,9 +59,12 @@ class Gpu:
         self.words = self.submissions = self.draws = self.clears = self.copies = self.uploads = self.reports = 0
         self.moved = {}
         self.clock = 1000
+        self.handle_at = 0
         self.log = []                                   # draws and what was set for them
         self.written = {}                               # uploads: address, bytes
         self.good = set()                               # programs whose heads were looked at
+        self.told = True                                # the driver tells the shaders how many samples there are: from version 8 on
+        self.samples = {}                               # draws: samples of a dot, how many of them the shader runs for, and the smooth edges on
 
     # ---------------------------------------------------------------- memory
     def map(self, va, size, host, kind, name):
@@ -159,10 +165,19 @@ class Gpu:
                 if r[0x238c] + 4 > r[0x2380]:
                     raise Wrong(f'constant {r[0x238c]:#x} in a buffer of {r[0x2380]:#x}')
                 self.vm.write(self.at(a, 4, 'constants'), struct.pack('<I', v))
+                # NVC0_CB_AUX_INFO(4) + NVC0_CB_AUX_TEX_INFO(0), + NVC0_CB_AUX_SAMPLE_COUNT; a new device has another place
+                if a & 0xffff in (0x20, 0x220) and any(a & ~0xffff == m[0] + 0xa0000 for m in self.maps):
+                    self.handle_at = a & ~0xffff | 0x20
                 r[0x238c] += 4
             elif m == 0x1614:
                 self.draws += 1
                 self.programs(r)
+                if not r.get(0x192c, 1) & 1:
+                    self.flat_draw(r)
+                else:
+                    self.count_samples(r)
+                if hasattr(self.vm, 'drawn'):
+                    self.vm.drawn(r)
         elif c == 0x902d and m == 0x8dc:
             self.blit(r)
 
@@ -185,6 +200,16 @@ class Gpu:
                 if bad:
                     raise Wrong('; '.join(bad))
                 self.good.add((i, head, code))
+
+    def count_samples(self, r):
+        count, runs = 1 << r.get(0x15d0, 0), r.get(0x754, 0)
+        if runs > 1 and not runs & 16:
+            raise Wrong(f'the shader runs {runs:#x} times for a dot')
+        said = self.vm.u32(self.at(self.handle_at + 0x200, 4, 'the number of samples')) if self.told else count
+        if said != count:                                                       # NVC0_CB_AUX_SAMPLE_COUNT
+            raise Wrong(f'the shader is told {said} samples, and there are {count}')
+        key = count, max(runs & 15, 1), r.get(0x1534, 0) & 1, r.get(0xfbc, 0xffff) & 0xffff
+        self.samples[key] = self.samples.get(key, 0) + 1
 
     def number(self, r, m): return (r.get(m, 0) & 0xff) << 32 | r.get(m + 4, 0)
 
@@ -290,6 +315,8 @@ class Gpu:
         to, source = r[0x200], r[0x230]
         x, y, width, height = (r[0x8b0 + 4 * i] for i in range(4))
         step = r[0x8c0], r[0x8c4], r[0x8c8], r[0x8cc]
+        if step in ((0, 2, 0, 2), (0, 2, 0, 1)):
+            return self.several_to_one(r, to, source, x, y, width, height, step[3])
         if order.get(to, 1) != order.get(source, 2) or step != (0, 1, 0, 1) or r.get(0x290, 0) or r.get(0x2ac, 3) != 3:
             raise Wrong(f'a blit of the 2D unit that is not played: {source:#x} to {to:#x}, step {step}')
         sx, sy = r[0x8d4], r[0x8dc]
@@ -301,6 +328,103 @@ class Gpu:
                 self.vm.write(place, data[at:at + n])
         self.copies += 1
         self.moved['blit'] = self.moved.get('blit', 0) + width * 4 * height
+
+    def several_to_one(self, r, to, source, x, y, width, height, down):
+        """Four samples lie as a square of two by two dots, two beside each other: asked in the middle between them, with a soft filter, that is their mean."""
+        if to != source or to not in (0xcf, 0xd5) or r[0x88c] != 0x11 or r[0x8d0] or r[0x8d8] != (0 if down == 2 else 1 << 31):
+            raise Wrong(f'a blit of four samples that is not played: {source:#x} to {to:#x}, way {r[0x88c]:#x}, from {r[0x8d0]:#x}, {r[0x8d8]:#x}')
+        sx, sy = r[0x8d4] - 1, r[0x8dc] - (down == 2)
+        for line in range(height):
+            rows = []
+            for k in range(down):
+                rows.append(bytearray(width * 8))
+                for place, at, n in self.flat(r, 0, sx * 4, sy + down * line + k, width * 8, 'blit'):
+                    rows[k][at:at + n] = self.vm.read(place, n)
+            data = bytes((sum(row[8 * i + k + d] for row in rows for d in (0, 4)) + down) // (2 * down) for i in range(width) for k in range(4))
+            for place, at, n in self.flat(r, 1, x * 4, y + line, width * 4, 'blit'):
+                self.vm.write(place, data[at:at + n])
+        self.copies += 1
+        self.moved[f'{2 * down} to one'] = self.moved.get(f'{2 * down} to one', 0) + width * 4 * height
+
+    def flat_draw(self, r):
+        """A draw whose corners are places on the picture itself: this is how a picture is laid onto another one. It is drawn, by the programs that
+        the driver made: every dot of one triangle that covers more than the picture."""
+        def program(i):
+            va = self.number(r, 0x1608) + r[0x2004 + 0x40 * i]
+            return self.vm.read(self.at(va + 80, self.written[va + 80], 'program'), self.written[va + 80])
+
+        if any(r.get(0x2000 + 0x40 * i, 0) & 1 for i in (2, 3, 4)) or r.get(0xd78) != 3 or not r[0x1c00] >> 12 & 1:
+            raise Wrong('a draw in places of the picture that is not played')
+        stride, corners = r[0x1c00] & 0xfff, []
+        for n in range(r[0xd74], r[0xd74] + 3):
+            given = {}
+            for k in range(2):
+                form = r[0x1160 + 4 * k]
+                count = {0x4: 2, 0x2: 3}[form >> 21 & 63]
+                at = self.at(self.number(r, 0x1c04) + n * stride + (form >> 7 & 0x3fff), 4 * count, 'corners')
+                given.update({0x80 + 16 * k + 4 * i: v for i, v in enumerate(struct.unpack(f'<{count}I', self.vm.read(at, 4 * count)))})
+            corners.append({k: f32(v) for k, v in Thread(program(1), None, lambda a, vertex: given[a]).run().out.items()})
+        (x0, y0), (x1, y1), (x2, y2) = ((c[0x70], c[0x74]) for c in corners)
+        area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)
+        table = self.handle_at - 0x20
+        ask = lambda buffer, at: self.vm.u32(self.at(table + at, 4, 'the names of pictures')) if buffer == 15 else 1 / 0
+        across, down = r[0xe04], r[0xe08]
+        base, width, height, form, memory = self.number(r, 0x800), r[0x808], r[0x80c], r[0x810], r[0x814]
+        if form not in (0xcf, 0xd5):
+            raise Wrong(f'draws into format {form:#x}')
+        code, asked = program(5), {}
+        for y in range(down & 0xffff, min(down >> 16, height)):
+            for x in range(across & 0xffff, min(across >> 16, width // 4 if memory >> 12 & 1 else width)):
+                b = ((x + .5 - x0) * (y2 - y0) - (x2 - x0) * (y + .5 - y0)) / area
+                c = ((x1 - x0) * (y + .5 - y0) - (x + .5 - x0) * (y1 - y0)) / area
+                if b < 0 or c < 0 or b + c > 1:
+                    raise Wrong(f'dot {x},{y} is not in the triangle')
+                between = lambda a, vertex: u32(1.0 if a == 0x7c else corners[0][a] + b * (corners[1][a] - corners[0][a]) + c * (corners[2][a] - corners[0][a]))
+                t = Thread(code, ask, between, lambda q: self.sample(r, q, asked)).run()
+                if t.out is None:
+                    continue
+                v = [max(0, min(255, int(f32(t.reg(k)) * 255 + 0.5))) for k in range(4)]
+                dot = bytes(v[k] for k in ((2, 1, 0, 3) if form == 0xcf else (0, 1, 2, 3)))
+                if memory >> 12 & 1:
+                    self.vm.write(self.at(base + y * width + x * 4, 4, 'draw'), dot)
+                else:
+                    self.vm.write(self.tiled(base, 'draw', x * 4, y, 0, 4, width * 4, height, memory)[0][0], dot)
+        self.moved['flat draws'] = self.moved.get('flat draws', 0) + 1
+
+    def sample(self, r, q, known):
+        """A picture of four bytes for each dot, asked by a program: the entries of the two tables say how. Places are in dots."""
+        if q['kind'] not in ('tex', 'zero') or any(q['offset']):
+            raise Wrong(f'a question about a picture that is not played: {q}')
+        if 'what' not in known:
+            what, how = q['handle'] & 0xfffff, q['handle'] >> 20
+            if what > r[0x157c] or how > r[0x1564]:
+                raise Wrong(f'picture {what} or sampler {how} is beyond its table')
+            known['what'] = struct.unpack('<8I', self.vm.read(self.at(self.number(r, 0x1574) + 32 * what, 32, 'the table of pictures'), 32))
+            known['how'] = struct.unpack('<8I', self.vm.read(self.at(self.number(r, 0x155c) + 32 * how, 32, 'the table of samplers'), 32))
+        t, s = known['what'], known['how']
+        width, height = t[4] & 0x3fffffff, t[5] & 0xffff
+        if t[2] >> 31 or t[0] & 0x3f != 8 or s[0] & 0x1ff != 2 | 2 << 3 | 2 << 6:
+            raise Wrong(f'a picture or a sampler that is not played: {t[0]:#x} {t[2]:#x} {s[0]:#x}')
+        base = (t[2] & 0xff) << 32 | t[1]
+
+        def dot(x, y):
+            x, y = max(0, min(width - 1, x)), max(0, min(height - 1, y))
+            if (x, y) not in known:
+                at = self.at(base + y * (t[3] & 0xfffff) + x * 4, 4, 'picture') if t[2] >> 18 & 1 else \
+                    self.tiled(base, 'picture', x * 4, y, 0, 4, width * 4, height, t[2] >> 22 - 4 & 0x70)[0][0]
+                known[x, y] = self.vm.read(at, 4)
+            return known[x, y]
+
+        x, y = (f32(v) for v in q['at'][:2])
+        if s[1] & 3 == 1:
+            found = [float(v) for v in dot(math.floor(x), math.floor(y))]
+        else:
+            fx, fy = x - .5 - math.floor(x - .5), y - .5 - math.floor(y - .5)
+            x, y = math.floor(x - .5), math.floor(y - .5)
+            four = dot(x, y), dot(x + 1, y), dot(x, y + 1), dot(x + 1, y + 1)
+            found = [(a * (1 - fx) + b * fx) * (1 - fy) + (c * (1 - fx) + d * fx) * fy for a, b, c, d in zip(*four)]
+        of = lambda k: found[k - 2] / 255 if 2 <= k <= 5 else float(k > 5)
+        return [u32(of(t[0] >> at & 7)) for at in (18, 21, 24, 27)]
 
     def clear(self, r, v):
         self.clears += 1

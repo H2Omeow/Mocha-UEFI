@@ -15,9 +15,10 @@ OP = dict(add=0, and_=1, break_=2, breakc=3, case=6, continue_=7, cut=9, default
            discard=13, div=14, dp3=16, dp4=17, else_=18, endif=21, endloop=22, exp=25, frc=26, ftoi=27, ge=29, iadd=30, if_=31, ige=33,
           itof=43, ld=45, log=47, loop=48, lt=49, mad=50, min=51, max=52, mov=54, movc=55, mul=56, resinfo=61, ret=62, rsq=68, sample=69, sample_l=72, sqrt=75, sincos=77,
           dcl_resource=88, dcl_cb=89, dcl_sampler=90, dcl_input=95, dcl_input_sgv=96, dcl_input_ps=98, dcl_input_ps_sgv=99, dcl_input_ps_siv=100, dcl_output=101,
-          dcl_output_siv=103, dcl_temps=104)
+          dcl_output_siv=103, dcl_temps=104, ishl=41, ld_ms=46, lod=108, gather4=109, samplepos=110, sampleinfo=111)
 R, V, O, X, IMM, S, T, CB, ICB = 0, 1, 2, 3, 4, 6, 7, 8, 9
-POSITION, VERTEX_ID, PRIMITIVE_ID, INSTANCE_ID, FRONT = 1, 6, 7, 8, 9
+POSITION, VERTEX_ID, PRIMITIVE_ID, INSTANCE_ID, FRONT, SAMPLE = 1, 6, 7, 8, 9, 10
+RASTERIZER, COVERAGE = 14, 15
 
 
 def mask(kind, n, m='xyzw'):
@@ -82,12 +83,17 @@ def op(name, *operands, flags=0, offset=None):
 
 
 SAT, NONZERO = 1 << 13, 1 << 18
-LINEAR, FLAT = 2 << 11, 4 << 11
+LINEAR, FLAT, SAME, CENTROID, EACH = 2 << 11, 4 << 11, 1 << 11, 3 << 11, 6 << 11        # SAME: no way between the corners; EACH: at the sample
 
 
-def program(kind, *parts):
+def program(kind, *parts, minor=0):
     words = [w for p in parts for w in p]
-    return [kind << 16 | 0x40, len(words) + 2] + words
+    return [kind << 16 | 0x40 | minor, len(words) + 2] + words
+
+
+def number(v):
+    """a number that is not part of four"""
+    return [0x4001, v]
 
 
 PS, VS, GS = 0, 1, 2
@@ -232,7 +238,76 @@ ps_which = program(PS, op('dcl_input_ps_sgv', mask(V, 2, 'x'), [PRIMITIVE_ID], f
 ps_face = program(PS, op('dcl_input_ps_sgv', mask(V, 2, 'x'), [FRONT], flags=FLAT), op('dcl_output', mask(O, 0)),
                   op('movc', mask(O, 0, 'yz'), src(V, 2, 'xxxx'), imm(0.0, 1.0, 0.0, 0.0), imm(0.0, 0.0, 1.0, 0.0)),
                   op('mov', mask(O, 0, 'xw'), imm(0.0, 0.0, 0.0, 1.0)), op('ret'))
+# ------------------------------------------------------------------ Direct3D 10.1. The words are as Microsoft's compiler writes them: compared
+# with the finished shaders in the tests of Wine (dlls/d3d11/tests/d3d11.c).
+IN_PICTURE = [op('dcl_input_ps_siv', mask(V, 0, 'xy'), [POSITION], flags=FLAT), op('dcl_output', mask(O, 0))]
+PICTURE, SAMPLES_4, CUBES = 3 << 11, 4 << 11, 10 << 11                             # kinds of pictures
+new = lambda *parts: program(PS, *[w for p in parts for w in (p if isinstance(p[0], list) else [p])], minor=1)
+# the red of four neighbours at once, and once more one dot further on; the corners between the dots are asked, there is no doubt which four
+ps_gather = new(op('dcl_sampler', bare(S, 0)), op('dcl_resource', bare(T, 1), [0x5555], flags=PICTURE), IN_PICTURE, op('dcl_temps', [3]),
+                op('ftou', mask(R, 0, 'xy'), src(V, 0, 'xyxx')),
+                op('and_', mask(R, 0, 'xy'), src(R, 0, 'xyxx'), imm(3)),
+                op('utof', mask(R, 0, 'xy'), src(R, 0, 'xyxx')),
+                op('mad', mask(R, 0, 'xy'), src(R, 0, 'xyxx'), imm(0.25), imm(0.25)),
+                op('gather4', mask(R, 1), src(R, 0, 'xyxx'), src(T, 1), one(S, 0, 'x')),
+                op('gather4', mask(R, 2), src(R, 0, 'xyxx'), src(T, 1, 'wzyx'), one(S, 0, 'x'), offset=(1, -1, 0)),
+                op('mad', mask(O, 0), src(R, 2), imm(10.0), src(R, 1)), op('ret'))
+# which size of a picture fits: twice as many dots as places, then sixteen times
+ps_lod = new(op('dcl_sampler', bare(S, 0)), op('dcl_resource', bare(T, 0), [0x5555], flags=PICTURE), op('dcl_input_ps', mask(V, 1, 'xy'), flags=LINEAR),
+             op('dcl_output', mask(O, 0)), op('dcl_temps', [2]),
+             op('lod', mask(O, 0, 'xy'), src(V, 1, 'xyxx'), src(T, 0), bare(S, 0)),
+             op('mul', mask(R, 0, 'xy'), src(V, 1, 'xyxx'), imm(8.0)),
+             op('lod', mask(R, 1, 'yz'), src(R, 0, 'xyxx'), src(T, 0, 'zxyw'), bare(S, 0)),
+             op('mov', mask(O, 0, 'zw'), src(R, 1, 'yyyz')), op('ret'))
+# how many samples there are and where they lie, of a picture and of what is drawn into
+ps_about = new(op('dcl_resource', bare(T, 0), [0x5555], flags=SAMPLES_4), IN_PICTURE, op('dcl_temps', [3]),
+               op('ftou', mask(R, 0, 'xy'), src(V, 0, 'xyxx')),
+               op('and_', mask(R, 0, 'x'), src(R, 0, 'xxxx'), imm(3)),
+               op('sampleinfo', mask(R, 1, 'x'), one(T, 0, 'x'), flags=1 << 11), op('utof', mask(O, 0, 'x'), src(R, 1, 'xxxx')),
+               op('sampleinfo', mask(O, 0, 'y'), [2 | 2 << 2 | RASTERIZER << 12]),
+               op('samplepos', mask(R, 1, 'xy'), src(T, 0), one(R, 0, 'x')),
+               op('samplepos', mask(R, 2, 'xy'), [swizzle('xyxx') | RASTERIZER << 12], one(R, 0, 'x')),
+               op('uge', mask(R, 0, 'z'), src(R, 0, 'yyyy'), imm(16)),
+               op('movc', mask(O, 0, 'zw'), src(R, 0, 'zzzz'), src(R, 2, 'xxxy'), src(R, 1, 'xxxy')), op('ret'))
+# the red of all four samples of a dot
+ps_samples = new(op('dcl_resource', bare(T, 0), [0x5555], flags=SAMPLES_4), IN_PICTURE, op('dcl_temps', [3]),
+                 op('ftou', mask(R, 0, 'xy'), src(V, 0, 'xyxx')), op('mov', mask(R, 0, 'zw'), imm(0)), op('mov', mask(R, 2, 'x'), number(3)),
+                 op('ld_ms', mask(O, 0, 'x'), src(R, 0), src(T, 0, 'xyzw'), number(0)),
+                 op('ld_ms', mask(O, 0, 'y'), src(R, 0), src(T, 0, 'yxzw'), number(1)),
+                 op('ld_ms', mask(R, 1), src(R, 0), src(T, 0), number(2)), op('mov', mask(O, 0, 'z'), src(R, 1, 'xxxx')),
+                 op('ld_ms', mask(R, 1), src(R, 0), src(T, 0), one(R, 2, 'x')), op('mov', mask(O, 0, 'w'), src(R, 1, 'xxxx')), op('ret'))
+# once for each sample: which one it is
+ps_number = new(op('dcl_input_ps_sgv', mask(V, 2, 'x'), [SAMPLE], flags=SAME), op('dcl_output', mask(O, 0)), op('dcl_temps', [1]),
+                op('utof', mask(R, 0, 'x'), src(V, 2, 'xxxx')), op('mad', mask(O, 0), src(R, 0, 'xxxx'), imm(0.2, 0.0, 0.0, 0.0), imm(0.2, 0.0, 0.0, 1.0)), op('ret'))
+# where in its dot the value is taken: at the sample itself, or at a place that is covered
+where = lambda mode: new(op('dcl_input_ps', mask(V, 1, 'xy'), flags=mode), op('dcl_output', mask(O, 0)), op('dcl_temps', [1]),
+                         op('mul', mask(R, 0, 'xy'), src(V, 1, 'xyxx'), imm(32.0)), op('frc', mask(O, 0, 'xy'), src(R, 0, 'xyxx')),
+                         op('mov', mask(O, 0, 'zw'), imm(1.0)), op('ret'))
+ps_place, ps_covered = where(EACH), where(CENTROID)
+# only one sample of each dot is written, another one from dot to dot
+ps_mask = new(op('dcl_input_ps_siv', mask(V, 0, 'x'), [POSITION], flags=FLAT), op('dcl_input_ps', mask(V, 1), flags=LINEAR), op('dcl_output', mask(O, 0)),
+              op('dcl_output', [COVERAGE << 12]), op('dcl_temps', [1]),
+              op('ftou', mask(R, 0, 'x'), src(V, 0, 'xxxx')), op('and_', mask(R, 0, 'x'), src(R, 0, 'xxxx'), imm(3)),
+              op('ishl', [1 | COVERAGE << 12], number(1), one(R, 0, 'x')), op('mov', mask(O, 0), src(V, 1)), op('ret'))
+# one side of one of several cubes, each side with one direction that points at its middle
+ps_cube = new([OP['customdata'] | 3 << 11, 2 + 32] + [w for v in ((1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1), (0, 0, 0), (0, 0, 0))
+                                                      for w in imm(*map(float, v), 0.0)[1:]],
+              op('dcl_sampler', bare(S, 0)), op('dcl_resource', bare(T, 0), [0x5555], flags=CUBES), IN_PICTURE, op('dcl_temps', [2]),
+              op('ftou', mask(R, 0, 'xy'), src(V, 0, 'xyxx')),
+              op('and_', mask(R, 0, 'xy'), src(R, 0, 'xyxx'), imm(1, 7, 0, 0)),
+              op('mov', mask(R, 1, 'xyz'), [swizzle('xyzx') | ICB << 12 | 1 << 20 | 2 << 22] + one(R, 0, 'y')),
+              op('utof', mask(R, 1, 'w'), src(R, 0, 'xxxx')),
+              op('ige', mask(R, 0, 'z'), src(R, 0, 'yyyy'), imm(6)),
+              op('sample_l', mask(R, 1), src(R, 1), src(T, 0), bare(S, 0), imm(0.0)),
+              op('movc', mask(O, 0), src(R, 0, 'zzzz'), imm(0.0), src(R, 1)), op('ret'))
+# the same colour for two pictures
+ps_two = new(op('dcl_input_ps', mask(V, 1), flags=LINEAR), op('dcl_output', mask(O, 0)), op('dcl_output', mask(O, 1)),
+             op('mov', mask(O, 0), src(V, 1)), op('mov', mask(O, 1), src(V, 1)), op('ret'))
+# corners in the registers 20 and 21; until 10.0 there were 16
+vs_high = program(VS, op('dcl_input', mask(V, 20)), op('dcl_input', mask(V, 21)), op('dcl_output_siv', mask(O, 0), [POSITION]), op('dcl_output', mask(O, 1)),
+                  op('mov', mask(O, 0), src(V, 20)), op('mov', mask(O, 1), src(V, 21)), op('ret'), minor=1)
 UINT = 1
+COLOUR, PLACE = ('SV_Target', 0, 0, 15, 0), ('SV_Position', 1, 0, 15, 3)
 SHADERS = {
     'ps_which': (ps_which, [('SV_Position', 1, 0, 15, 0), ('VALUE', 0, 1, 15, 0), ('SV_PrimitiveID', 7, 2, 1, 1, UINT)], [('SV_Target', 0, 0, 15, 0)]),
     'ps_face': (ps_face, [('SV_Position', 1, 0, 15, 0), ('VALUE', 0, 1, 15, 0), ('SV_IsFrontFace', 9, 2, 1, 1, UINT)], [('SV_Target', 0, 0, 15, 0)]),
@@ -248,6 +323,17 @@ SHADERS = {
     'ps_colour': (ps_colour, [('SV_Position', 1, 0, 15, 0), ('VALUE', 0, 1, 15, 15)], [('SV_Target', 0, 0, 15, 0)]),
     'ps_picture': (ps_picture, [('SV_Position', 1, 0, 15, 0), ('VALUE', 0, 1, 15, 3)], [('SV_Target', 0, 0, 15, 0)]),
     'ps_sums': (ps_sums, [('SV_Position', 1, 0, 15, 0), ('VALUE', 0, 1, 15, 1)], [('SV_Target', 0, 0, 15, 0)]),
+    'ps_gather': (ps_gather, [PLACE], [COLOUR]),
+    'ps_lod': (ps_lod, [('SV_Position', 1, 0, 15, 0), ('VALUE', 0, 1, 15, 3)], [COLOUR]),
+    'ps_about': (ps_about, [PLACE], [COLOUR]),
+    'ps_samples': (ps_samples, [PLACE], [COLOUR]),
+    'ps_number': (ps_number, [('SV_Position', 1, 0, 15, 0), ('VALUE', 0, 1, 15, 0), ('SV_SampleIndex', 10, 2, 1, 1, UINT)], [COLOUR]),
+    'ps_place': (ps_place, [('SV_Position', 1, 0, 15, 0), ('VALUE', 0, 1, 15, 3)], [COLOUR]),
+    'ps_covered': (ps_covered, [('SV_Position', 1, 0, 15, 0), ('VALUE', 0, 1, 15, 3)], [COLOUR]),
+    'ps_mask': (ps_mask, [('SV_Position', 1, 0, 15, 1), ('VALUE', 0, 1, 15, 15)], [COLOUR, ('SV_Coverage', 0, 0xffffffff, 1, 14, UINT)]),
+    'ps_cube': (ps_cube, [PLACE], [COLOUR]),
+    'ps_two': (ps_two, [('SV_Position', 1, 0, 15, 0), ('VALUE', 0, 1, 15, 15)], [COLOUR, ('SV_Target', 0, 1, 15, 0, 3, 1)]),
+    'vs_high': (vs_high, [('POSITION', 0, 20, 15, 15), ('VALUE', 0, 21, 15, 15)], [('SV_Position', 1, 0, 15, 0), ('VALUE', 0, 1, 15, 0)]),
 }
 
 
@@ -255,8 +341,9 @@ def signature(entries):
     names = b''
     at = 8 + 24 * len(entries)
     rows = b''
-    for name, system, register, m, used, *kind in entries:                 # kind: 3, a number with a point, if nothing is said
-        rows += struct.pack('<6I', at + len(names), 0, system, *(kind or [3]), register, m | used << 8)
+    for name, system, register, m, used, *kind in entries:                 # kind: 3, a number with a point, if nothing is said; then the number of the name
+        kind, index = (kind + [3, 0][len(kind):])[:2]
+        rows += struct.pack('<6I', at + len(names), index, system, kind, register, m | used << 8)
         names += name.encode() + b'\0'
     names += b'\xab' * (-len(names) % 4)
     return struct.pack('<2I', len(entries), 8) + rows + names
@@ -324,9 +411,43 @@ def known(files):
     return good, bad
 
 
+def after(words, i):
+    """Where the operand that begins at i ends, by what it says itself"""
+    first, i = words[i], i + 1
+    more = first >> 31
+    while more:
+        more, i = words[i] >> 31, i + 1
+    if first >> 12 & 0xff == 4:                                             # a number, or four
+        return i + (4 if first & 3 == 2 else 1)
+    for d in range(first >> 20 & 3):
+        how = first >> 22 + 3 * d & 7                                       # 0: a number, 2: a register, 3: a number and a register
+        i = i + 1 if how == 0 else after(words, i + (how == 3))
+    return i
+
+
+def lengths(words):
+    """Instructions whose length is not that of their operands; declarations have other things too and are not looked at"""
+    bad, i = [], 2
+    while i < len(words):
+        code, length, more, at = words[i] & 0x7ff, words[i] >> 24 & 0x7f, words[i] >> 31, i + 1
+        if code == 53:                                                      # a table
+            i += words[i + 1]
+            continue
+        while more:
+            more, at = words[at] >> 31, at + 1
+        if code < 88 or code >= 107:
+            while at < i + length:
+                at = after(words, at)
+            bad += [] if at == i + length else [(i, code)]
+        i += length
+    return bad if i == len(words) else [*bad, 'the end']
+
+
 def text():
     out = '/* made by shaders.py */\n'
     for name, (words, inputs, outputs) in SHADERS.items():
+        if lengths(words):
+            raise SystemExit(f'{name}: the length of an instruction is wrong: {lengths(words)}')
         for kind, w in (('words', words), ('file', struct.unpack(f'<{len(c := container(words, inputs, outputs)) // 4}I', c))):
             out += f'static const unsigned {name}_{kind}[{len(w)}] = {{\n'
             out += ''.join('\t' + ''.join(f'0x{x:08x}, ' for x in w[i:i + 10]).rstrip() + '\n' for i in range(0, len(w), 10)) + '};\n'

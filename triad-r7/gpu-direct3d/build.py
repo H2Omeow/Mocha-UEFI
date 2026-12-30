@@ -5,7 +5,7 @@ The compiler for the GPU's programs, the driver for its 3D class and the Direct3
 .deps/mesa-24.3.4, which stays as it was released. mesa.patch holds what is changed in it; um/ is our own part.
 
 --work DIR   keeps the intermediate files there and compiles again only what changed.
---write      puts the results in build/windows-triad-r7/gpu-direct3d-4 and creates receipt.json, once each.
+--write      puts the results in build/windows-triad-r7/gpu-direct3d-10 and creates receipt.json, once each.
 --verify     builds everything again and compares with both.
 """
 import argparse
@@ -26,7 +26,7 @@ MESA = ROOT / '.deps/mesa-24.3.4/src-tree'
 KIT = ROOT / '.deps/wdk-rs5'
 SDK = ROOT / '.deps/sdk-rs5-um'
 LLVM = ROOT / 'desktop/.build/tools/usr'
-OUT = ROOT / 'build/windows-triad-r7/gpu-direct3d-4'
+OUT = ROOT / 'build/windows-triad-r7/gpu-direct3d-10'
 SHIPPED = ('mochaum.dll', 'mochad3d.exe', 'mochaum.map')
 RECEIPT = HERE / 'receipt.json'
 WORKERS = 6
@@ -253,7 +253,7 @@ def compile_one(job):
 def compile_all(work, sources, extra=()):
     kit = overlay(work)
     inc = [x for i in INCLUDES for root in ('tree', 'gen') if (work / root / i).is_dir() for x in ('-I', f'{root}/{i}')] + \
-        ['-include', 'arguments.h', '-I', str(HERE / 'um/compat'), '-I', str(HERE / 'um'), '-I', str(HERE.parent / 'gpu-windows-driver-2')]
+        ['-include', 'arguments.h', '-I', str(HERE / 'um/compat'), '-I', str(HERE / 'um'), '-I', str(HERE.parent / 'gpu-windows-driver-4')]
     jobs = []
     for s in sources:
         own = Path(s).is_absolute()

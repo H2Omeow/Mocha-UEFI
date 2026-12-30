@@ -20,7 +20,7 @@ def read(work):
     source = work / 'layouts.c'
     source.write_text('#include "um/mocha_winsys.h"\n#include <d3dkmthk.h>\n' + ''.join(f'{n} v{i};\n' for i, n in enumerate(NAMES)))
     kit = build.overlay(work)
-    done = build.tool('clang-18', *build.FLAGS, *build.C, '-I', build.HERE, '-I', build.HERE.parent / 'gpu-windows-driver-2', '-I', build.MESA / 'include/winddk',
+    done = build.tool('clang-18', *build.FLAGS, *build.C, '-I', build.HERE, '-I', build.HERE.parent / 'gpu-windows-driver-4', '-I', build.MESA / 'include/winddk',
                       *kit, '-Xclang', '-fdump-record-layouts', '-S', '-o', '/dev/null', source)
     out = {}
     for part in done.stdout.split('*** Dumping AST Record Layout')[1:]:

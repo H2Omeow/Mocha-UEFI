@@ -33,7 +33,7 @@ As of 28 December 2026. ✅ and 🚧 were seen on the real tablet.
 | ✅ | Battery level | Shown by Windows |
 | ✅ | Memory card | Windows runs from it |
 | 🚧 | Wi-Fi | Works, but only when the firmware is started from a computer; a rare crash was fixed recently and is being watched |
-| 🚧 | GPU | Test programs draw with Direct3D 11; the desktop and ordinary programs are not accelerated yet |
+| 🚧 | GPU | December 30: the desktop is drawn by the GPU, in landscape too; ordinary programs get Direct3D up to 10.1; the clock adjusts itself, up to 852 MHz. All of our own tests pass, games have hardly been tried. The source is here; systems made by the flash tool do not have this driver yet |
 | 🚧 | Internal storage | Read only |
 | 🚧 | x86 programs | Through [x86run](x86run), written for this project; opens some programs, with stutter and crashes |
 | 🧪 | CPU frequency scaling, USB host, faster charging | Written, never tried on the tablet |
@@ -109,7 +109,7 @@ To find a driver, start with [docs/SOURCES.md](docs/SOURCES.md) (Chinese, but th
 
 ## Contributing
 
-Issues and pull requests are welcome, in Chinese or English. Help is needed most with GPU acceleration for the desktop, Wi-Fi signal and stability, and the camera and Bluetooth.
+Issues and pull requests are welcome, in Chinese or English. Help is needed most with Direct3D 11.0 and games on the GPU, Wi-Fi signal and stability, and the camera and Bluetooth.
 Please do not ask for or share Windows images. Remove serial numbers, network names and account names from logs before posting them.
 
 ## License

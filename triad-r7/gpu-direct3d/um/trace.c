@@ -10,18 +10,41 @@ static HANDLE file = INVALID_HANDLE_VALUE;
 static LONG lines;
 
 #define MOST 20000                     /* lines of one run; a card is not for endless files */
+#define FULL (4 << 20)                 /* bytes: then the desktop program's begins anew */
 
+/* The desktop program has no temporary folder of its own, and it is started again if it fails: then the next one must not
+ * overwrite what the last one had to say. It also lets go of the driver and takes it again, and then it is the same program with
+ * the same number: in the black starts of 2026-12-28 each time emptied the log of the time before, which would have told why. So
+ * its log only grows, up to a size, and each time begins with a line of its own. */
 void trace_open(const wchar_t *program)
 {
-   wchar_t path[MAX_PATH + 64];
-   DWORD n = GetTempPathW(MAX_PATH, path);
+   wchar_t folder[MAX_PATH], path[2 * MAX_PATH], number[16] = L"";
+   const bool grows = !_wcsicmp(program, L"dwm.exe");
+   FILETIME now;
+   DWORD n;
+   int i;
 
-   if (trace_on || !n || n > MAX_PATH)
-      return;
-   _snwprintf(path + n, ARRAYSIZE(path) - n - 1, L"mochaum-%ls.log", program);
-   path[ARRAYSIZE(path) - 1] = 0;
-   file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, 0, NULL);
-   trace_on = file != INVALID_HANDLE_VALUE;
+   if (grows)
+      _snwprintf(number, ARRAYSIZE(number) - 1, L"-%lu", GetCurrentProcessId());
+   for (i = 0; i < 2 && !trace_on; ++i) {
+      n = i ? GetWindowsDirectoryW(folder, MAX_PATH) : GetTempPathW(MAX_PATH, folder);
+      if (!n || n >= MAX_PATH)
+         continue;
+      _snwprintf(path, ARRAYSIZE(path) - 1, L"%ls%ls\\mochaum-%ls%ls.log", folder, i ? L"\\Temp" : L"", program, number);
+      path[ARRAYSIZE(path) - 1] = 0;
+      file = CreateFileW(path, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, grows ? OPEN_ALWAYS : CREATE_ALWAYS,
+                         0, NULL);
+      if (grows && file != INVALID_HANDLE_VALUE && GetFileSize(file, NULL) > FULL) {
+         CloseHandle(file);
+         file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, 0, NULL);
+      }
+      trace_on = file != INVALID_HANDLE_VALUE;
+   }
+   if (trace_on && grows) {
+      GetSystemTimeAsFileTime(&now);
+      trace_line("===== the driver is loaded, seconds since 1601: %llu",
+                 (((unsigned long long)now.dwHighDateTime << 32) | now.dwLowDateTime) / 10000000);
+   }
 }
 
 static void line(const char *format, va_list ap)
